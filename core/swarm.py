@@ -217,6 +217,10 @@ class Swarm:
         handle = PeerHandle(peer_id=None, room_id=room_id, pc=pc)
         self._wire_pc(handle)
         channel = pc.createDataChannel(CHANNEL_NAME)
+        
+        # ДОБАВЛЕНО: сохраняем канал в handle для хоста, чтобы broadcast работал
+        handle.channel = channel
+        
         self._wire_channel(handle, channel)
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
