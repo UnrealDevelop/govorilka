@@ -36,10 +36,20 @@ jobs:
 
   build:
     needs: test
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    
     steps:
     - uses: actions/checkout@v4
     
+    - name: Install Linux dependencies for Qt
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libegl1 libxkbcommon-x11-0 libdbus-1-3 libfontconfig1 libgl1
+        
     - name: Install uv
       uses: astral-sh/setup-uv@v5
       with:
@@ -51,8 +61,16 @@ jobs:
     - name: Build with PyInstaller
       run: uv run pyinstaller --onefile --windowed --name govorilka app/main.py
       
-    - name: Upload artifact
+    - name: Upload artifact (Windows)
+      if: runner.os == 'Windows'
       uses: actions/upload-artifact@v4
       with:
         name: govorilka-windows
         path: dist/govorilka.exe
+        
+    - name: Upload artifact (Linux)
+      if: runner.os == 'Linux'
+      uses: actions/upload-artifact@v4
+      with:
+        name: govorilka-linux
+        path: dist/govorilka
