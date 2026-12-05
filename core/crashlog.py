@@ -35,15 +35,25 @@ def log_exception(exc_info=None, context=""):
 
 
 def _show_message(path):
+    # Сначала пробуем PySide6 (современный UI)
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        app = QApplication.instance()
+        if app is not None:
+            QMessageBox.warning(None, "Govorilka",
+                                "Произошла ошибка. Подробности записаны в файл:\n" + path)
+            return
+    except Exception:
+        pass
+
+    # Fallback: tkinter (если PySide6 недоступен)
     try:
         import tkinter as tk
         from tkinter import messagebox
-
         root = tk.Tk()
         root.withdraw()
-        messagebox.showwarning(
-            "Govorilka",
-            "Произошла ошибка. Подробности записаны в файл:\n" + path)
+        messagebox.showwarning("Govorilka",
+                               "Произошла ошибка. Подробности записаны в файл:\n" + path)
         root.destroy()
     except Exception:
         pass
@@ -56,8 +66,7 @@ def guard(fn):
         try:
             return fn(*args, **kwargs)
         except Exception:
-            path = log_exception(
-                context="Обработчик: " + getattr(fn, "__name__", "?"))
+            path = log_exception(context="Обработчик: " + getattr(fn, "__name__", "?"))
             _show_message(path)
 
     return wrapper
