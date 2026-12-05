@@ -119,7 +119,7 @@ class MainWindow(QMainWindow):
         inv_row.addWidget(self.inv_preview, 1)
         btn_copy_inv = QPushButton("Скопировать приглашение")
         btn_copy_inv.clicked.connect(guard(lambda: self._copy_text(
-            self.ticket_text, "приглашение скопировано — отправьте его гостю")))
+            self.ticket_text, "приглашение скопировано — отправьте его гостю", self.host_status)))
         inv_row.addWidget(btn_copy_inv)
         layout.addLayout(inv_row)
 
@@ -180,7 +180,7 @@ class MainWindow(QMainWindow):
         ans_row.addWidget(self.ans_preview, 1)
         btn_copy_ans = QPushButton("Скопировать ответ")
         btn_copy_ans.clicked.connect(guard(lambda: self._copy_text(
-            self.answer_text, "ответ скопирован — верните эту строку хосту")))
+            self.answer_text, "ответ скопирован — верните эту строку хосту", self.guest_status)))
         ans_row.addWidget(btn_copy_ans)
         layout.addLayout(ans_row)
 
@@ -249,11 +249,11 @@ class MainWindow(QMainWindow):
         for btn in self.mute_buttons:
             btn.setText(label)
 
-    def _copy_text(self, text, note=None):
+    def _copy_text(self, text, note=None, status_label=None):
         if text:
             QApplication.clipboard().setText(text)
-            if note:
-                self.host_status.setText(note)
+            if note and status_label:
+                status_label.setText(note)
 
     def _paste_into(self, entry):
         text = QApplication.clipboard().text()
@@ -275,12 +275,16 @@ class MainWindow(QMainWindow):
         text = self.host_entry.text().strip()
         if text and self.room_ids["host"]:
             self.commands.put({"kind": "broadcast", "room_id": self.room_ids["host"], "text": text})
+            # ДОБАВЛЕНО: эхо для хоста
+            self._log_chat(self.host_chat, f"[Я] {text}")
             self.host_entry.clear()
 
     def _send_guest(self):
         text = self.guest_entry.text().strip()
         if text and self.room_ids["guest"]:
             self.commands.put({"kind": "broadcast", "room_id": self.room_ids["guest"], "text": text})
+            # ДОБАВЛЕНО: эхо для гостя
+            self._log_chat(self.guest_chat, f"[Я] {text}")
             self.guest_entry.clear()
 
     def _apply_devices(self):
