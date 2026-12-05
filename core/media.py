@@ -100,11 +100,17 @@ def downmix_to_mono(data: bytes, channels: int) -> bytes:
     return out.tobytes()
 
 
-def make_frame(data: bytes) -> av.AudioFrame:
-    """Собирает av.AudioFrame (s16, mono, 48 кГц, 960 сэмплов) из PCM-байтов."""
+def make_frame(data: bytes, pts: int = None) -> av.AudioFrame:
+    """Собирает av.AudioFrame (s16, mono, 48 кГц, 960 сэмплов) из PCM-байтов.
+
+    pts обязателен для aiortc: без него отправка кадров обрывается после первого.
+    """
     frame = av.AudioFrame(format="s16", layout="mono", samples=SAMPLES_PER_FRAME)
     frame.sample_rate = SAMPLE_RATE
     frame.planes[0].update(data)
+    frame.time_base = fractions.Fraction(1, SAMPLE_RATE)
+    if pts is not None:
+        frame.pts = pts
     return frame
 
 
@@ -252,7 +258,7 @@ class MicTrack(AudioStreamTrack):
         # Опрос очереди с короткой паузой: кадр приходит каждые 20 мс,
         # задержка незаметна. Блокирующее ожидание в отдельном потоке
         # запрещено — см. докстринг модуля.
-        self.recv_calls += 1
+     self.recv_calls += 1
         while True:
             try:
                 data = self._frames.get_nowait()
@@ -260,7 +266,8 @@ class MicTrack(AudioStreamTrack):
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             self.recv_frames += 1
-            return make_frame(pad_frame(data))
+            pts = self.recv_frames * SAMPLES_PER_FRAME  # или накопленный счётчик
+            return make_frame(pad_frame(data), pts=pts)
 
 
 class Speaker:
