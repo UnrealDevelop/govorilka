@@ -38,6 +38,7 @@ numpy.frombuffer.
 """
 
 import asyncio
+import fractions
 import queue as _queue
 import sys
 from array import array
@@ -258,7 +259,7 @@ class MicTrack(AudioStreamTrack):
         # Опрос очереди с короткой паузой: кадр приходит каждые 20 мс,
         # задержка незаметна. Блокирующее ожидание в отдельном потоке
         # запрещено — см. докстринг модуля.
-     self.recv_calls += 1
+        self.recv_calls += 1
         while True:
             try:
                 data = self._frames.get_nowait()
@@ -266,7 +267,7 @@ class MicTrack(AudioStreamTrack):
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             self.recv_frames += 1
-            pts = self.recv_frames * SAMPLES_PER_FRAME  # или накопленный счётчик
+            pts = self.recv_frames * SAMPLES_PER_FRAME
             return make_frame(pad_frame(data), pts=pts)
 
 
