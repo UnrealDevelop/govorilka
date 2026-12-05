@@ -1,279 +1,360 @@
-"""Аудио-конвейер этапа 2: захват микрофона и воспроизведение голоса.
+"""Swarm — обязательный фасад над WebRTC.
 
-Параметры по спецификации: 48 кГц, моно, кадр 20 мс. Джиттер-буфер, гейт
-тишины и PLC НЕ пишутся сами — они внутри aiortc.
+UI и прикладной код НЕ работают с RTCPeerConnection напрямую.
+Все сетевые события публикуются в одну общую очередь для UI.
 
-Формат PCM внутри программы: int16 (s16), little-endian, 1 канал, 48 кГц.
-Кадр = 20 мс = 960 сэмплов = 1920 байта.
+Этап 2: к каждому соединению добавлен голос. Один MicTrack на программу
+(микрофон) добавляется в каждое соединение, один Speaker на программу
+воспроизводит входящий трек собеседника. Для 1-на-1 этого достаточно;
+микшер для 3-4 участников появится на этапе 4.
 
-Захват: колбэк PortAudio (sounddevice) пишет PCM в очередь. Трек читает
-очередь и отдаёт кадры aiortc. Если очередь переполняется (компьютер
-тормозит), самые старые кадры выбрасываются — задержка не растёт.
+Сторож аудио: Bluetooth-гарнитуры переключают профили и прибивают
+открытые потоки, поэтому диагностика каждые 2 секунды проверяет оба
+потока и переоткрывает любой, чьё состояние не «активен». Если микрофон
+не поднимается два цикла подряд — переупорядочивание: закрыть вывод,
+поднять захват, заново открыть вывод (гонка профилей часто снимается
+именно порядком открытия).
 
-Важно: recv() опрашивает очередь циклом с короткой паузой, а не блокирует
-отдельный поток ожидания. Поток с бесконечным ожиданием не дал бы процессу
-завершиться после закрытия окна (Python ждёт такие потоки на выходе) —
-в Диспетчере задач висели бы процессы govorilka.exe.
-
-Важно: исключение внутри колбэка PortAudio sounddevice печатает в stderr
-(в exe без консоли его не видно) и МОЛЧА останавливает поток. Поэтому
-колбэки обёрнуты в try/except: исключения считаются и попадают в строку
-диагностики.
-
-Важно: буфер вывода outdata — это numpy-массив int16. Присваивать ему
-байты напрямую НЕЛЬЗЯ: numpy попытается превратить весь кусок байтов в
-одно число через int() и упадёт с ValueError. PCM кладётся через
-numpy.frombuffer.
-
-Важно: у Bluetooth-гарнитур переключение профилей (микрофон/высокое
-качество звука) прибивает открытые потоки. Поэтому start() ловит свои
-исключения сам (поток остаётся «не открытым», а текст ошибки сохраняется),
-а сторож в Swarm перезапускает поток при любом состоянии, кроме активного.
-Системные входы Realtek (2 канала, 44100 Гц) с нашими 48 кГц/моно
-несовместимы — выбирать их не стоит.
-
-Важно: каждый av.AudioFrame обязан нести pts и time_base — по ним aiortc
-ставит RTP-таймстампы. Кадр без pts убивает таск отправки после первого
-же кадра (снаружи это выглядит как «запросов трека 1 и всё»). Трек ведёт
-собственные часы: pts растёт на 960 сэмплов за кадр.
-
-Модуль не открывает звуковые устройства при импорте: чистая логика
-(форматы, уровни, сведение) тестируется без звука, звук включается
-только вызовом start().
+Ручной выбор устройств: индексы PortAudio хранятся в Swarm; смена
+устройства переоткрывает соответствующий поток немедленно.
 """
 
 import asyncio
-import queue as _queue
-import sys
-from array import array
-from fractions import Fraction
+import itertools
+import uuid
 
-import av
-import numpy as np
-from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
+from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
+                    RTCSessionDescription)
 
-SAMPLE_RATE = 48000
-SAMPLES_PER_FRAME = 960          # 20 мс при 48 кГц
-FRAME_BYTES = SAMPLES_PER_FRAME * 2   # int16 = 2 байта на сэмпл
+from .crashlog import log_exception
+from .events import post
+from .media import MicTrack, Speaker
+from .protocol import TEXT, decode, encode
+from .rooms import RoomBook, RoomError
+from .tickets import decode_ticket, encode_ticket
 
-# Сколько кадров может лежать в очереди: 25 кадров = 0,5 секунды.
-QUEUE_LIMIT = 25
-
-# Пауза опроса очереди в recv(): кадр приходит каждые 20 мс, 5 мс — с запасом.
-POLL_SECONDS = 0.005
+CHANNEL_NAME = "govorilka"
+DIAG_INTERVAL = 2.0  # период диагностических сообщений, секунды
 
 
-def silence() -> bytes:
-    """Кадр тишины в основном формате программы."""
-    return b"\x00" * FRAME_BYTES
+class PeerHandle:
+    def __init__(self, peer_id, room_id, pc):
+        self.peer_id = peer_id
+        self.room_id = room_id
+        self.pc = pc
+        self.channel = None
+
+    def send_raw(self, raw):
+        if self.channel is not None and self.channel.readyState == "open":
+            self.channel.send(raw)
 
 
-def frame_level(data: bytes) -> float:
-    """Пиковый уровень PCM-кадра: 0.0 = тишина, 1.0 = максимальная громкость."""
-    if len(data) < 2:
-        return 0.0
-    n = len(data) // 2
-    samples = array("h", data[: n * 2])
-    if sys.byteorder == "big":
-        samples.byteswap()
-    peak = max(abs(s) for s in samples)
-    return peak / 32768.0
-
-
-def pad_frame(data: bytes) -> bytes:
-    """Дотягивает кусок PCM до полного кадра тишиной (короткий хвост в конце)."""
-    if len(data) >= FRAME_BYTES:
-        return data[:FRAME_BYTES]
-    return data + b"\x00" * (FRAME_BYTES - len(data))
-
-
-def downmix_to_mono(data: bytes, channels: int) -> bytes:
-    """Сводит многоканальный PCM (int16, чередование каналов) в моно.
-
-    Удалённая сторона после декодирования Opus присылает стерео —
-    плеер работает в моно, поэтому каналы усредняются.
-    """
-    if channels <= 1:
-        return data
-    frames = len(data) // (2 * channels)
-    out = array("h", bytes(2 * frames))
-    for i in range(frames):
-        total = 0
-        for c in range(channels):
-            pos = (i * channels + c) * 2
-            total += int.from_bytes(data[pos:pos + 2], "little", signed=True)
-        out[i] = total // channels
-    return out.tobytes()
-
-
-def make_frame(data: bytes, pts=None) -> av.AudioFrame:
-    """Собирает av.AudioFrame (s16, mono, 48 кГц, 960 сэмплов) из PCM-байтов.
-
-    pts — временная метка кадра в сэмплах (обязательна для aiortc: без неё
-    кодер Opus роняет таск отправки после первого кадра).
-    """
-    frame = av.AudioFrame(format="s16", layout="mono", samples=SAMPLES_PER_FRAME)
-    frame.sample_rate = SAMPLE_RATE
-    frame.planes[0].update(data)
-    if pts is not None:
-        frame.pts = pts
-        frame.time_base = Fraction(1, SAMPLE_RATE)
-    return frame
-
-
-def list_devices():
-    """Списки звуковых устройств: (входы, выходы).
-
-    Каждый элемент — (индекс PortAudio, имя для показа). Вызывается из
-    потока логики; звуковые устройства при этом не открываются.
-    """
-    import sounddevice as sd
-    inputs, outputs = [], []
-    for i, d in enumerate(sd.query_devices()):
-        name = f"#{i}: {d['name']}"
-        if d["max_input_channels"] > 0:
-            inputs.append((i, name))
-        if d["max_output_channels"] > 0:
-            outputs.append((i, name))
-    return inputs, outputs
-
-
-class MicTrack(AudioStreamTrack):
-    """Медиа-трек микрофона: отдаёт aiortc кадры из очереди захвата."""
-
-    kind = "audio"
-
-    def __init__(self):
-        super().__init__()
-        self._frames = _queue.Queue(maxsize=QUEUE_LIMIT)
+class Swarm:
+    def __init__(self, ice_servers, events, book=None,
+                 in_device=None, out_device=None):
+        self.ice_servers = ice_servers
+        self.events = events
+        self.book = book if book is not None else RoomBook()
+        # inv_id -> handle: хост ждёт ответ по каждому выписанному приглашению
+        self.pending = {}
+        self._seq = itertools.count(1)
+        self.swarm_id = uuid.uuid4().hex[:12]
+        # аудио (этап 2): устройства открываются только при установке связи
+        self.mic = None
+        self.speaker = None
         self._muted = False
-        self._device = None   # индекс PortAudio или None (по умолчанию)
-        self._stream = None   # sounddevice.InputStream, открывается в start()
-        self.level_last = 0.0  # уровень последнего захваченного кадра
-        self.captured = 0      # сколько колбэков принесли кадры
-        self.capture_errors = 0  # сколько проблем заметил PortAudio или колбэк
-        self.last_error = ""   # текст последней ошибки колбэка, если была
-        self.open_error = ""   # текст последней ошибки открытия потока
-        self.restarts = 0      # сколько раз поток перезапускался сторожем
-        self.recv_calls = 0    # сколько раз aiortc запросил кадр у трека
-        self.recv_frames = 0   # сколько раз в ответ ушёл живой кадр из очереди
-        self._pts = 0          # часы трека: сэмплы с начала передачи
+        self._diag_task = None
+        self._diag_room = None
+        self._mic_fail_streak = 0
+        self._audio_started = False
+        self.in_device = in_device
+        self.out_device = out_device
 
-    # --- чистая часть (без звуковых устройств) ---
+    def _new_pc(self):
+        servers = [
+            RTCIceServer(
+                urls=cfg["urls"],
+                username=cfg.get("username"),
+                credential=cfg.get("credential"),
+            )
+            for cfg in self.ice_servers
+            if cfg.get("urls")
+        ]
+        return RTCPeerConnection(RTCConfiguration(servers))
 
-    def set_muted(self, muted: bool):
-        self._muted = bool(muted)
-        if self._muted:
-            self.level_last = 0.0
+    def _mic_track(self):
+        if self.mic is None:
+            self.mic = MicTrack()
+            self.mic.set_muted(self._muted)
+            self.mic.set_device(self.in_device)
+        return self.mic
 
-    def set_device(self, index):
-        """Выбрать устройство захвата (индекс PortAudio) или None = по умолчанию."""
-        self._device = index
+    def _speaker(self):
+        if self.speaker is None:
+            self.speaker = Speaker()
+            self.speaker.set_device(self.out_device)
+        return self.speaker
 
-    def feed(self, data: bytes):
-        """Колбэк PortAudio кладёт сюда PCM. Переполнение = выбрасываем старое."""
-        if self._muted:
+    def _post_diag(self, text):
+        if self._diag_room is not None:
+            post(self.events, "text", room_id=self._diag_room,
+                 peer_id="diag", text=text)
+
+    def _start_audio(self):
+        """Открывает звук и запускает диагностику. Вызывается при 'connected'."""
+        try:
+            for line in self._mic_track().start() + self._speaker().start():
+                self._post_diag(line)
+        except Exception as e:
+            post(self.events, "error",
+                 message=f"звуковое устройство не открылось: {e}")
             return
-        self.level_last = frame_level(data)
-        while True:
-            try:
-                self._frames.put_nowait(data)
-                return
-            except _queue.Full:
-                try:
-                    self._frames.get_nowait()   # старейший кадр — за борт
-                except _queue.Empty:
-                    pass
+        self._audio_started = True
+        if self._diag_task is None:
+            self._diag_task = asyncio.get_running_loop().create_task(self._diag_loop())
 
-    def pending_frames(self) -> int:
-        return self._frames.qsize()
-
-    def capture_level(self) -> float:
-        """Пиковый уровень последнего захваченного кадра (0..1)."""
-        return self.level_last
-
-    def capture_stats(self):
-        """(сколько колбэков с кадрами, сколько проблем)."""
-        return self.captured, self.capture_errors
-
-    def recv_stats(self):
-        """(запросов кадра от aiortc, отдано живых кадров) — для диагностики."""
-        return self.recv_calls, self.recv_frames
-
-    def stream_active(self):
-        """True/False — состояние потока; None — поток не открыт."""
-        if self._stream is None:
-            return None
-        return bool(self._stream.active)
-
-    # --- звуковая часть ---
-
-    def start(self):
-        """Открывает захват микрофона. Возвращает строки диагностики.
-
-        Если открыть не удалось, поток остаётся несозданным (None), а текст
-        ошибки сохраняется — сторож попробует снова. Ничего не делает,
-        если поток уже открыт.
-        """
-        if self._stream is not None:
-            return []
-        import sounddevice as sd
-        info = []
+    def set_devices(self, in_device, out_device):
+        """Смена устройств: мгновенно переоткрывает потоки, если звук уже открыт."""
+        self.in_device = in_device
+        self.out_device = out_device
+        if not self._audio_started:
+            return  # устройства применятся при первом 'connected'
         try:
-            self._stream = sd.InputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-                blocksize=SAMPLES_PER_FRAME, device=self._device,
-                callback=self._on_audio)
-            st = self._stream
-            info.append(f"поток захвата: устройство #{st.device}, "
-                        f"{st.samplerate:.0f} Гц, active={st.active}")
-            if not st.active:
-                st.start()
-                info.append(f"поток захвата запущен вручную: active={st.active}")
-            self.open_error = ""
+            if self.mic is not None:
+                self.mic.set_device(in_device)
+                for line in self.mic.restart():
+                    self._post_diag(f"[захват] {line}")
+            if self.speaker is not None:
+                self.speaker.set_device(out_device)
+                for line in self.speaker.restart():
+                    self._post_diag(f"[вывод] {line}")
         except Exception as e:
-            self._stream = None
-            self.open_error = repr(e)
-            info.append(f"захват открыть не удалось: {self.open_error}")
-        return info
+            post(self.events, "error",
+                 message=f"смена звукового устройства не удалась: {e}")
 
-    def restart(self):
-        """Переоткрывает поток захвата (сторож или смена устройства)."""
-        self.restarts += 1
-        self.stop()
-        return self.start()
-
-    def _on_audio(self, indata, frames, time_info, status):
+    async def _diag_loop(self):
+        """Раз в 2 секунды: сторож потоков и отчёт о состоянии аудио."""
         try:
-            self.captured += 1
-            if status:
-                self.capture_errors += 1
-                self.last_error = f"состояние PortAudio: {status}"
-            self.feed(bytes(indata))
-        except Exception as e:
-            self.capture_errors += 1
-            self.last_error = repr(e)
+            while True:
+                await asyncio.sleep(DIAG_INTERVAL)
+                if self._diag_room is None:
+                    continue
+                if self.book.get(self._diag_room) is None:
+                    continue  # комната закрыта — диагностика не нужна
+                notes = []
+                # сторож: любой поток, чьё состояние не «активен», переоткрываем
+                for obj, label in ((self.mic, "захват"), (self.speaker, "вывод")):
+                    if obj is not None and obj.stream_active() is not True:
+                        for line in obj.restart():
+                            notes.append(f"[{label}] {line}")
+                # микрофон не поднялся два цикла подряд — переупорядочивание
+                if self.mic is not None and self.mic.stream_active() is not True:
+                    self._mic_fail_streak += 1
+                else:
+                    self._mic_fail_streak = 0
+                if (self._mic_fail_streak >= 2 and self.speaker is not None
+                        and self.speaker.stream_active() is True):
+                    self._mic_fail_streak = 0
+                    notes.append("вывод, похоже, мешает захвату — переупорядочиваю")
+                    self.speaker.stop_stream()
+                    for line in self.mic.restart():
+                        notes.append(f"[захват] {line}")
+                    for line in self.speaker.restart():
+                        notes.append(f"[вывод] {line}")
+                if self.mic is not None:
+                    cap, cap_err = self.mic.capture_stats()
+                    lvl = self.mic.capture_level()
+                    cap_active = self.mic.stream_active()
+                    mic_note = self.mic.last_error or self.mic.open_error
+                    mic_restarts = self.mic.restarts
+                    calls, got = self.mic.recv_stats()
+                else:
+                    cap, cap_err, lvl, cap_active = -1, -1, 0.0, None
+                    mic_note, mic_restarts, calls, got = "", 0, -1, -1
+                if self.speaker is not None:
+                    rec, rlvl = self.speaker.stats()
+                    out_active = self.speaker.stream_active()
+                    out_note = self.speaker.last_error or self.speaker.open_error
+                    play_err = self.speaker.play_errors
+                    attached = self.speaker.attached
+                else:
+                    rec, rlvl, out_active, out_note, play_err = -1, 0.0, None, "", -1
+                    attached = False
+                text = (f"диагностика: захват активен {cap_active} · кадров {cap} "
+                        f"(ошибок {cap_err}, перезапусков {mic_restarts}) · уровень "
+                        f"{lvl:.2f} · запросов трека {calls} (с кадром {got}) · "
+                        f"трек подключен {attached} · вывод активен {out_active} "
+                        f"(ошибок вывода {play_err}) · от собеседника {rec} · "
+                        f"громкость {rlvl:.2f}")
+                for note in (mic_note, out_note, *notes):
+                    if note:
+                        text += f" · {note}"
+                self._post_diag(text)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log_exception(context="Диагностика аудио остановлена")
 
-    def stop(self):
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
+    def set_muted(self, muted):
+        """Приглушить микрофон. Работает и до первого соединения."""
+        self._muted = bool(muted)
+        if self.mic is not None:
+            self.mic.set_muted(self._muted)
 
-    async def recv(self):
-        # Опрос очереди с короткой паузой: кадр приходит каждые 20 мс,
-        # задержка незаметна. Блокирующее ожидание в отдельном потоке
-        # запрещено — см. докстринг модуля.
-        self.recv_calls += 1
-        while True:
+    async def create_room(self):
+        return self.book.create(is_host=True).room_id
+
+    async def get_invitation(self, room_id):
+        """Новое приглашение — на каждого гостя отдельно (SDP привязан к соединению)."""
+        room = self.book.get(room_id)
+        if room is None:
+            raise RoomError(f"комната {room_id} не найдена")
+        if not room.is_host:
+            raise RoomError("приглашения создаёт только хост")
+        pc = self._new_pc()
+        pc.addTrack(self._mic_track())
+        inv_id = uuid.uuid4().hex[:12]
+        handle = PeerHandle(peer_id=None, room_id=room_id, pc=pc)
+        self._wire_pc(handle)
+        channel = pc.createDataChannel(CHANNEL_NAME)
+        self._wire_channel(handle, channel)
+        offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        self.pending[inv_id] = handle
+        return encode_ticket(
+            {
+                "v": 1,
+                "kind": "invitation",
+                "room_id": room_id,
+                "inv": inv_id,
+                "peer_id": self.swarm_id,
+                "offer": {"type": "offer", "sdp": pc.localDescription.sdp},
+            }
+        )
+
+    async def accept_invitation(self, ticket_raw):
+        """Гость принимает приглашение: создаёт комнату и ответ для хоста."""
+        t = decode_ticket(ticket_raw)
+        if t is None or t.get("kind") != "invitation":
+            raise ValueError("приглашение повреждено или скопировано не целиком")
+        room = self.book.accept(t["room_id"], is_host=False)
+        pc = self._new_pc()
+        guest_peer_id = uuid.uuid4().hex[:12]
+        handle = PeerHandle(peer_id=t["peer_id"], room_id=t["room_id"], pc=pc)
+        room.add_peer(t["peer_id"], handle)
+        self._wire_pc(handle)
+        await pc.setRemoteDescription(
+            RTCSessionDescription(sdp=t["offer"]["sdp"], type="offer")
+        )
+        pc.addTrack(self._mic_track())
+        answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+        return encode_ticket(
+            {
+                "v": 1,
+                "kind": "answer",
+                "room_id": t["room_id"],
+                "inv": t["inv"],
+                "peer_id": guest_peer_id,
+                "answer": {"type": "answer", "sdp": pc.localDescription.sdp},
+            }
+        )
+
+    async def add_answer(self, answer_raw):
+        """Хост применяет ответ гостя — соединение собирается."""
+        t = decode_ticket(answer_raw)
+        if t is None or t.get("kind") != "answer":
+            raise ValueError("ответ гостя повреждён или скопирован не целиком")
+        handle = self.pending.pop(t.get("inv"), None)
+        if handle is None:
+            raise ValueError(
+                "ответ не соответствует ни одному активному приглашению "
+                "(уже использован или приглашение создано заново)"
+            )
+        room = self.book.get(handle.room_id)
+        handle.peer_id = t["peer_id"]
+        room.add_peer(handle.peer_id, handle)
+        await handle.pc.setRemoteDescription(
+            RTCSessionDescription(sdp=t["answer"]["sdp"], type="answer")
+        )
+
+    def broadcast(self, room_id, text):
+        """Отправить текст всем участникам комнаты."""
+        room = self.book.get(room_id)
+        if room is None:
+            raise RoomError(f"комната {room_id} не найдена")
+        raw = encode(room_id, TEXT, next(self._seq), {"text": text})
+        for handle in room.peers.values():
+            handle.send_raw(raw)
+
+    async def close_room(self, room_id):
+        """Закрыть комнату: разорвать соединения и забыть её."""
+        room = self.book.get(room_id)
+        if room is None:
+            raise RoomError(f"комната {room_id} не найдена")
+        if self._diag_task is not None:
+            self._diag_task.cancel()
+            self._diag_task = None
+            self._diag_room = None
+        handles = list(room.peers.values()) + [
+            h for h in self.pending.values() if h.room_id == room_id
+        ]
+        for inv_id, h in list(self.pending.items()):
+            if h.room_id == room_id:
+                self.pending.pop(inv_id, None)
+        self.book.remove(room_id)
+        for h in handles:
             try:
-                data = self._frames.get_nowait()
-            except _queue.Empty:
-                await asyncio.sleep(POLL_SECONDS)
-                continue
-            self.recv_frames += 1
-            pts = self._pts
-            self._pts += SAMPLES_PER_FRAME
-            return make_frame(pad_frame(data), pts=pts)
+                await h.pc.close()
+            except Exception:
+                pass
+
+    def route_incoming(self, handle, raw):
+        """Входящее сообщение: проверка, доставка остальным, событие в UI."""
+        msg = decode(raw)
+        if msg is None or msg["room_id"] != handle.room_id:
+            return
+        if msg["type"] != TEXT:
+            return  # файлы и служебные типы появятся на этапах 8-9
+        text = msg["payload"].get("text")
+        if not isinstance(text, str):
+            return
+        room = self.book.get(handle.room_id)
+        if room is not None:
+            for other in room.others(handle.peer_id):
+                other.send_raw(raw)
+        post(self.events, "text", room_id=handle.room_id,
+             peer_id=handle.peer_id, text=text)
+
+    def _wire_pc(self, handle):
+        pc = handle.pc
+
+        @pc.on("datachannel")
+        def _on_datachannel(channel):
+            handle.channel = channel
+            self._wire_channel(handle, channel)
+
+        @pc.on("track")
+        def _on_track(track):
+            if track.kind == "audio":
+                # На этапе 2 входящий аудиопоток один — подключаем к плееру.
+                # Микшер для нескольких гостей появится на этапе 4.
+                self._speaker().attach(track)
+
+        @pc.on("connectionstatechange")
+        def _on_state():
+            post(self.events, "conn_state", room_id=handle.room_id,
+                 peer_id=handle.peer_id, state=pc.connectionState)
+            if pc.connectionState == "connected":
+                self._diag_room = handle.room_id
+                self._start_audio()
+
+    def _wire_channel(self, handle, channel):
+        @channel.on("open")
+        def _on_open():
+            post(self.events, "peer_joined", room_id=handle.room_id,
+                 peer_id=handle.peer_id)
+
+        @channel.on("message")
+        def _on_message(raw):
+            self.route_incoming(handle, raw)
