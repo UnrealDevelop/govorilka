@@ -1,7 +1,4 @@
-"""Govorilka — точка входа.
-
-Этап 1: окно хост/гость, обмен текстом между двумя процессами.
-"""
+"""Govorilka — точка входа (этап 3, PySide6)."""
 
 from core.crashlog import install
 
@@ -10,19 +7,14 @@ install()
 WINDOW_TITLE = "Govorilka"
 
 
-def build_window():
-    import tkinter as tk
-
-    window = tk.Tk()
-    window.title(WINDOW_TITLE)
-    window.geometry("760x620")
-    return window
-
-
 def main():
-    from ui.window import run_app
+    from PySide6.QtWidgets import QApplication
+    from ui.main_window import MainWindow
 
-    run_app(build_window)
+    app = QApplication([])
+    window = MainWindow()
+    window.show()
+    app.exec()
 
 
 if __name__ == "__main__":
