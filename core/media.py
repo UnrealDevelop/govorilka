@@ -228,17 +228,28 @@ class QueueTrack(AudioStreamTrack):
 
 
 class MixerTrack(AudioStreamTrack):
-    """Исходящий трек, который микширует указанные источники."""
+    """Исходящий трек, который динамически микширует входящие потоки из Swarm."""
     kind = "audio"
 
-    def __init__(self, sources):
+    def __init__(self, swarm, guest_peer_id=None):
         super().__init__()
-        self.sources = sources
+        self.swarm = swarm
+        self.guest_peer_id = guest_peer_id
         self._sent_frames = 0
+        self._subscribed_queues = {}
 
     async def recv(self):
         frames_data = []
-        for track in self.sources:
+        sources = [self.swarm._mic_track()]
+        
+        # Берем актуальные треки гостей на момент вызова
+        for pid, tap in self.swarm.incoming_taps.items():
+            if pid != self.guest_peer_id and pid not in self.swarm.muted_peers:
+                if pid not in self._subscribed_queues:
+                    self._subscribed_queues[pid] = tap.subscribe()
+                sources.append(QueueTrack(self._subscribed_queues[pid]))
+        
+        for track in sources:
             try:
                 frame = await track.recv()
                 frames_data.append(bytes(frame.planes[0]))
@@ -285,6 +296,7 @@ class Speaker:
                 continue
             
             frames_data = []
+            dead_tracks = []
             for track in self._tracks:
                 try:
                     frame = await track.recv()
@@ -293,11 +305,13 @@ class Speaker:
                     mono = downmix_to_mono(data, channels)
                     frames_data.append(mono)
                 except MediaStreamError:
-                    await asyncio.sleep(0.05)
-                    break
+                    dead_tracks.append(track)
                 except Exception:
-                    await asyncio.sleep(0.05)
-                    break
+                    dead_tracks.append(track)
+
+            for dt in dead_tracks:
+                if dt in self._tracks:
+                    self._tracks.remove(dt)
 
             if frames_data:
                 mono_mix = mix_pcm(frames_data)
