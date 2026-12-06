@@ -25,8 +25,14 @@ class Room:
     def add_peer(self, peer_id, handle):
         if peer_id in self.peers:
             raise RoomError(f"участник {peer_id} уже в комнате")
+        
+        # Гостевая комната может иметь только одно соединение (с хостом)
+        if not self.is_host and len(self.peers) >= 1:
+            raise RoomError("гостевая комната может содержать только соединение с хостом")
+            
         if len(self.peers) >= MAX_GUESTS:
             raise RoomFullError("комната заполнена (максимум 4 человека, включая хоста)")
+            
         self.peers[peer_id] = handle
 
     def remove_peer(self, peer_id):
@@ -51,7 +57,7 @@ class RoomBook:
 
     def accept(self, room_id, is_host=False):
         if room_id in self._rooms:
-            raise RoomError(f"комната {room_id} уже существует")
+            raise RoomError(f"комната {room_id} уже существует локально")
         room = Room(room_id, is_host)
         self._rooms[room_id] = room
         return room
