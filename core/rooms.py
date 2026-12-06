@@ -23,6 +23,8 @@ class Room:
         self.peers = {}  # peer_id -> PeerHandle
 
     def add_peer(self, peer_id, handle):
+        if peer_id in self.peers:
+            raise RoomError(f"участник {peer_id} уже в комнате")
         if len(self.peers) >= MAX_GUESTS:
             raise RoomFullError("комната заполнена (максимум 4 человека, включая хоста)")
         self.peers[peer_id] = handle
@@ -48,9 +50,11 @@ class RoomBook:
         return room
 
     def accept(self, room_id, is_host=False):
-        if room_id not in self._rooms:
-            self._rooms[room_id] = Room(room_id, is_host)
-        return self._rooms[room_id]
+        if room_id in self._rooms:
+            raise RoomError(f"комната {room_id} уже существует")
+        room = Room(room_id, is_host)
+        self._rooms[room_id] = room
+        return room
 
     def get(self, room_id):
         return self._rooms.get(room_id)
