@@ -185,13 +185,55 @@ class MicTrack(AudioStreamTrack):
             return make_frame(pad_frame(data), pts=pts)
 
 
+class TapTrack(AudioStreamTrack):
+    """Разветвитель: читает оригинальный трек ОДИН раз и раздает копии подписчикам."""
+    def __init__(self, original):
+        super().__init__()
+        self.original = original
+        self.queues = []
+        self._task = None
+
+    def subscribe(self) -> asyncio.Queue:
+        q = asyncio.Queue(maxsize=10)
+        self.queues.append(q)
+        if self._task is None:
+            self._task = asyncio.get_running_loop().create_task(self._run())
+        return q
+
+    async def _run(self):
+        while True:
+            try:
+                frame = await self.original.recv()
+                for q in self.queues:
+                    if q.full():
+                        q.get_nowait()
+                    q.put_nowait(frame)
+            except Exception:
+                for q in self.queues:
+                    q.put_nowait(None)
+                break
+
+
+class QueueTrack(AudioStreamTrack):
+    """Трек, который читает кадры из очереди (используется подписчиками TapTrack)."""
+    def __init__(self, queue):
+        super().__init__()
+        self.queue = queue
+
+    async def recv(self):
+        frame = await self.queue.get()
+        if frame is None:
+            raise MediaStreamError("End of stream")
+        return frame
+
+
 class MixerTrack(AudioStreamTrack):
-    """Исходящий трек, который микширует несколько входящих потоков в один."""
+    """Исходящий трек, который микширует указанные источники."""
     kind = "audio"
 
-    def __init__(self, source_tracks: list):
+    def __init__(self, sources):
         super().__init__()
-        self.sources = source_tracks
+        self.sources = sources
         self._sent_frames = 0
 
     async def recv(self):
@@ -204,7 +246,6 @@ class MixerTrack(AudioStreamTrack):
                 pass
         
         if not frames_data:
-            # Если все треки молчат, отдаем тишину
             data = silence()
         else:
             data = mix_pcm(frames_data)
@@ -231,7 +272,6 @@ class Speaker:
         self.attached = False
 
     def attach_many(self, tracks: list):
-        """Подключает список треков. Отменяет старую перекачку и запускает новую."""
         self._tracks = tracks
         self.attached = len(tracks) > 0
         if self._task is not None:
@@ -244,7 +284,6 @@ class Speaker:
                 await asyncio.sleep(0.1)
                 continue
             
-            # Собираем по одному кадру с каждого трека
             frames_data = []
             for track in self._tracks:
                 try:
@@ -254,9 +293,11 @@ class Speaker:
                     mono = downmix_to_mono(data, channels)
                     frames_data.append(mono)
                 except MediaStreamError:
-                    pass # Трек закрылся
+                    await asyncio.sleep(0.05)
+                    break
                 except Exception:
-                    pass
+                    await asyncio.sleep(0.05)
+                    break
 
             if frames_data:
                 mono_mix = mix_pcm(frames_data)
@@ -264,7 +305,6 @@ class Speaker:
                 self.level_last = frame_level(mono_mix)
                 self._push(mono_mix)
             else:
-                # Если ничего не пришло, спим чуть-чуть
                 await asyncio.sleep(0.02)
 
     def _push(self, data: bytes):
