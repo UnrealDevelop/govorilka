@@ -2,8 +2,9 @@
 
 import asyncio
 import queue
+import sys
 
-from core.crashlog import log_exception
+from core.crashlog import log_exception, set_disk_writes
 from core.events import post
 from core.privacy import PrivacyLevel, ice_servers_for
 from core.rooms import RoomError
@@ -22,6 +23,9 @@ class Logic:
         self.out_device = None
 
     def run_blocking(self):
+        if sys.platform == "win32":
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+            
         try:
             asyncio.run(self._run())
         except Exception:
@@ -50,7 +54,17 @@ class Logic:
     async def _handle(self, cmd):
         kind = cmd.get("kind")
         try:
-            if kind == "create_room":
+            if kind == "set_privacy":
+                new_level = cmd["level"]
+                # Проверка: нельзя включить полную приватность при активном звонке
+                if new_level == PrivacyLevel.FULL and self.swarm is not None and len(self.swarm.book._rooms) > 0:
+                    post(self.events, "error", message="завершите звонок, чтобы включить полную приватность")
+                    post(self.events, "privacy_rejected", value=self.level)
+                else:
+                    self.level = new_level
+                    set_disk_writes(self.level != PrivacyLevel.FULL)
+                    post(self.events, "privacy_changed", value=self.level)
+            elif kind == "create_room":
                 swarm = self._ensure()
                 room_id = await swarm.create_room()
                 ticket = await swarm.get_invitation(room_id)
