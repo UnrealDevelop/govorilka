@@ -1,4 +1,4 @@
-"""Полный UI на PySide6 (этап 4: групповой звонок)."""
+"""Полный UI на PySide6."""
 
 import queue
 import threading
@@ -293,9 +293,8 @@ class MainWindow(QMainWindow):
 
     def _privacy_changed(self, value):
         levels = [PrivacyLevel.FULL, PrivacyLevel.RESTRICTED, PrivacyLevel.LOW]
-        self.logic.level = levels[value]
-        self._update_privacy_desc(value)
-        self._update_storage_state()
+        # Отправляем команду, но не применяем сразу. Ждём ответа от логики.
+        self.commands.put({"kind": "set_privacy", "level": levels[value]})
 
     def _update_privacy_desc(self, value):
         desc = [
@@ -335,7 +334,25 @@ class MainWindow(QMainWindow):
 
     def _handle_event(self, ev):
         k = ev["kind"]
-        if k == "invitation":
+        if k == "privacy_changed":
+            # Логика подтвердила смену уровня
+            levels = [PrivacyLevel.FULL, PrivacyLevel.RESTRICTED, PrivacyLevel.LOW]
+            idx = levels.index(ev["value"])
+            self.privacy_slider.blockSignals(True)
+            self.privacy_slider.setValue(idx)
+            self.privacy_slider.blockSignals(False)
+            self._update_privacy_desc(idx)
+            self._update_storage_state()
+        elif k == "privacy_rejected":
+            # Логика отклонила смену (активный звонок)
+            levels = [PrivacyLevel.FULL, PrivacyLevel.RESTRICTED, PrivacyLevel.LOW]
+            idx = levels.index(ev["value"])
+            self.privacy_slider.blockSignals(True)
+            self.privacy_slider.setValue(idx)
+            self.privacy_slider.blockSignals(False)
+            self._update_privacy_desc(idx)
+            self._update_storage_state()
+        elif k == "invitation":
             self.room_ids["host"] = ev["room_id"]
             self.chats[ev["room_id"]] = self.host_chat
             self.ticket_text = ev["ticket"]
