@@ -5,11 +5,11 @@ import itertools
 import uuid
 
 from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
-                    RTCSessionDescription)
+                    RTCSessionDescription, MediaRelay)
 
 from .crashlog import log_exception
 from .events import post
-from .media import MicTrack, Speaker, MixerTrack, TapTrack, QueueTrack
+from .media import MicTrack, Speaker, MixerTrack
 from .protocol import TEXT, decode, encode
 from .rooms import RoomBook, RoomError
 from .tickets import decode_ticket, encode_ticket
@@ -40,6 +40,7 @@ class Swarm:
         self._seq = itertools.count(1)
         self.swarm_id = uuid.uuid4().hex[:12]
         
+        self.relay = MediaRelay()
         self.mic = None
         self.speaker = None
         self._muted = False
@@ -50,8 +51,8 @@ class Swarm:
         self.in_device = in_device
         self.out_device = out_device
 
-        self.incoming_taps = {}  # peer_id -> TapTrack
-        self.muted_peers = set() # peer_id, которым заглушили звук
+        self.incoming_tracks = {}  # peer_id -> MediaStreamTrack (уже через relay)
+        self.muted_peers = set()
 
     def _new_pc(self):
         servers = [
@@ -81,10 +82,10 @@ class Swarm:
     def _update_speaker(self):
         if self.speaker is None:
             return
-        active_tracks = []
-        for pid, tap in self.incoming_taps.items():
-            if pid not in self.muted_peers:
-                active_tracks.append(QueueTrack(tap.subscribe()))
+        active_tracks = [
+            tr for pid, tr in self.incoming_tracks.items()
+            if pid not in self.muted_peers
+        ]
         self.speaker.attach_many(active_tracks)
 
     def _post_diag(self, text):
@@ -148,8 +149,10 @@ class Swarm:
             raise RoomError("комната уже заполнена (максимум 3 гостя)")
             
         pc = self._new_pc()
-        # Добавляем динамический миксер
-        pc.addTrack(MixerTrack(self))
+        
+        # Для каждого гостя создаем свой MixerTrack
+        mixer = MixerTrack(self)
+        pc.addTrack(mixer)
         
         inv_id = uuid.uuid4().hex[:12]
         handle = PeerHandle(peer_id=None, room_id=room_id, pc=pc)
@@ -205,7 +208,7 @@ class Swarm:
         handle.peer_id = t["peer_id"]
         room.add_peer(handle.peer_id, handle)
         
-        # Настраиваем миксер для этого гостя, чтобы он не слышал сам себя
+        # Привязываем MixerTrack к ID этого гостя, чтобы тот не слышал сам себя
         for transceiver in handle.pc.getTransceivers():
             if transceiver.kind == "audio" and transceiver.sender and transceiver.sender.track:
                 if isinstance(transceiver.sender.track, MixerTrack):
@@ -241,7 +244,7 @@ class Swarm:
                 self.pending.pop(inv_id, None)
                 
         self.book.remove(room_id)
-        self.incoming_taps.clear()
+        self.incoming_tracks.clear()
         self.muted_peers.clear()
         self._update_speaker()
 
@@ -279,8 +282,10 @@ class Swarm:
         @pc.on("track")
         def _on_track(track):
             if track.kind == "audio":
-                tap = TapTrack(track)
-                self.incoming_taps[handle.peer_id] = tap
+                # Подписываемся на трек через relay, чтобы его можно было слушать
+                # и хосту, и отправлять в миксах другим гостям.
+                relayed_track = self.relay.subscribe(track)
+                self.incoming_tracks[handle.peer_id] = relayed_track
                 self._update_speaker()
                 post(self.events, "peer_joined", room_id=handle.room_id, peer_id=handle.peer_id)
 
@@ -292,7 +297,7 @@ class Swarm:
                 self._diag_room = handle.room_id
                 self._start_audio()
             elif pc.connectionState in ("failed", "closed", "disconnected"):
-                self.incoming_taps.pop(handle.peer_id, None)
+                self.incoming_tracks.pop(handle.peer_id, None)
                 self.muted_peers.discard(handle.peer_id)
                 self._update_speaker()
                 post(self.events, "peer_left", room_id=handle.room_id, peer_id=handle.peer_id)
