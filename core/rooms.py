@@ -1,5 +1,6 @@
 """Комнаты: локальное состояние комнат и участников."""
 
+MAX_ROOMS = 10
 MAX_GUESTS = 3
 
 
@@ -34,6 +35,8 @@ class RoomBook:
         self._rooms = {}
 
     def create(self, is_host=True):
+        if len(self._rooms) >= MAX_ROOMS:
+            raise RoomError(f"достигнут лимит комнат (максимум {MAX_ROOMS})")
         import uuid
         room_id = uuid.uuid4().hex[:8]
         room = Room(room_id, is_host)
@@ -42,8 +45,7 @@ class RoomBook:
 
     def accept(self, room_id, is_host=False):
         if room_id not in self._rooms:
-            room = Room(room_id, is_host)
-            self._rooms[room_id] = room
+            self._rooms[room_id] = Room(room_id, is_host)
         return self._rooms[room_id]
 
     def get(self, room_id):
