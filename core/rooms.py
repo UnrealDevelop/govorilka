@@ -8,6 +8,10 @@ class RoomError(Exception):
     pass
 
 
+class RoomLimitError(RoomError):
+    pass
+
+
 class RoomFullError(RoomError):
     pass
 
@@ -36,7 +40,7 @@ class RoomBook:
 
     def create(self, is_host=True):
         if len(self._rooms) >= MAX_ROOMS:
-            raise RoomError(f"достигнут лимит комнат (максимум {MAX_ROOMS})")
+            raise RoomLimitError(f"достигнут лимит комнат (максимум {MAX_ROOMS})")
         import uuid
         room_id = uuid.uuid4().hex[:8]
         room = Room(room_id, is_host)
