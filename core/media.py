@@ -1,4 +1,4 @@
-"""Аудио-конвейер: захват микрофона, воспроизведение и микширование."""
+"""Аудио-конвейер: захват микрофона и воспроизведение голоса."""
 
 import asyncio
 import fractions
@@ -9,8 +9,6 @@ from array import array
 import av
 import numpy as np
 from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
-
-from core.mixer import mix_pcm
 
 SAMPLE_RATE = 48000
 SAMPLES_PER_FRAME = 960
@@ -185,49 +183,13 @@ class MicTrack(AudioStreamTrack):
             return make_frame(pad_frame(data), pts=pts)
 
 
-class MixerTrack(AudioStreamTrack):
-    """Исходящий трек, который динамически микширует входящие потоки из Swarm."""
-    kind = "audio"
-
-    def __init__(self, swarm, guest_peer_id=None):
-        super().__init__()
-        self.swarm = swarm
-        self.guest_peer_id = guest_peer_id
-        self._sent_frames = 0
-
-    async def recv(self):
-        frames_data = []
-        sources = [self.swarm._mic_track()]
-        
-        # Динамически собираем актуальные треки гостей (кроме получателя)
-        for pid, track in self.swarm.incoming_tracks.items():
-            if pid != self.guest_peer_id and pid not in self.swarm.muted_peers:
-                sources.append(track)
-        
-        for track in sources:
-            try:
-                frame = await track.recv()
-                frames_data.append(bytes(frame.planes[0]))
-            except Exception:
-                pass
-        
-        if not frames_data:
-            data = silence()
-        else:
-            data = mix_pcm(frames_data)
-            
-        self._sent_frames += 1
-        pts = self._sent_frames * SAMPLES_PER_FRAME
-        return make_frame(data, pts=pts)
-
-
 class Speaker:
-    """Воспроизведение микса голосов."""
+    """Воспроизведение голоса собеседника."""
     def __init__(self):
         self._pcm = _queue.Queue(maxsize=QUEUE_LIMIT)
         self._device = None
         self._stream = None
-        self._tracks = []
+        self._track = None
         self._task = None
         self.received = 0
         self.level_last = 0.0
@@ -237,44 +199,30 @@ class Speaker:
         self.restarts = 0
         self.attached = False
 
-    def attach_many(self, tracks: list):
-        self._tracks = tracks
-        self.attached = len(tracks) > 0
+    def attach(self, track):
+        self._track = track
+        self.attached = True
         if self._task is not None:
             self._task.cancel()
         self._task = asyncio.get_running_loop().create_task(self._pump())
 
     async def _pump(self):
         while True:
-            if not self._tracks:
+            if self._track is None:
                 await asyncio.sleep(0.1)
                 continue
-            
-            frames_data = []
-            dead_tracks = []
-            for track in self._tracks:
-                try:
-                    frame = await track.recv()
-                    data = bytes(frame.planes[0])
-                    channels = len(frame.layout.channels) if frame.layout else 1
-                    mono = downmix_to_mono(data, channels)
-                    frames_data.append(mono)
-                except MediaStreamError:
-                    dead_tracks.append(track)
-                except Exception:
-                    dead_tracks.append(track)
-
-            for dt in dead_tracks:
-                if dt in self._tracks:
-                    self._tracks.remove(dt)
-
-            if frames_data:
-                mono_mix = mix_pcm(frames_data)
+            try:
+                frame = await self._track.recv()
+                data = bytes(frame.planes[0])
+                channels = len(frame.layout.channels) if frame.layout else 1
+                mono = downmix_to_mono(data, channels)
                 self.received += 1
-                self.level_last = frame_level(mono_mix)
-                self._push(mono_mix)
-            else:
-                await asyncio.sleep(0.02)
+                self.level_last = frame_level(mono)
+                self._push(mono)
+            except MediaStreamError:
+                break
+            except Exception:
+                break
 
     def _push(self, data: bytes):
         while True:
