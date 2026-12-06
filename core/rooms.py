@@ -1,6 +1,13 @@
 """Комнаты: локальное состояние комнат и участников."""
 
+MAX_GUESTS = 3
+
+
 class RoomError(Exception):
+    pass
+
+
+class RoomFullError(RoomError):
     pass
 
 
@@ -8,11 +15,11 @@ class Room:
     def __init__(self, room_id, is_host):
         self.room_id = room_id
         self.is_host = is_host
-        self.peers = {}  # peer_id -> PeerHandle (или любая структура)
+        self.peers = {}  # peer_id -> PeerHandle
 
     def add_peer(self, peer_id, handle):
-        if len(self.peers) >= 3:
-            raise RoomError("комната заполнена (максимум 4 человека, включая хоста)")
+        if len(self.peers) >= MAX_GUESTS:
+            raise RoomFullError("комната заполнена (максимум 4 человека, включая хоста)")
         self.peers[peer_id] = handle
 
     def remove_peer(self, peer_id):
