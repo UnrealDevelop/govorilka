@@ -5,7 +5,8 @@ import itertools
 import uuid
 
 from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
-                    RTCSessionDescription, MediaRelay)
+                    RTCSessionDescription)
+from aiortc.contrib.media import MediaRelay
 
 from .crashlog import log_exception
 from .events import post
@@ -150,7 +151,6 @@ class Swarm:
             
         pc = self._new_pc()
         
-        # Для каждого гостя создаем свой MixerTrack
         mixer = MixerTrack(self)
         pc.addTrack(mixer)
         
@@ -208,7 +208,6 @@ class Swarm:
         handle.peer_id = t["peer_id"]
         room.add_peer(handle.peer_id, handle)
         
-        # Привязываем MixerTrack к ID этого гостя, чтобы тот не слышал сам себя
         for transceiver in handle.pc.getTransceivers():
             if transceiver.kind == "audio" and transceiver.sender and transceiver.sender.track:
                 if isinstance(transceiver.sender.track, MixerTrack):
@@ -282,8 +281,6 @@ class Swarm:
         @pc.on("track")
         def _on_track(track):
             if track.kind == "audio":
-                # Подписываемся на трек через relay, чтобы его можно было слушать
-                # и хосту, и отправлять в миксах другим гостям.
                 relayed_track = self.relay.subscribe(track)
                 self.incoming_tracks[handle.peer_id] = relayed_track
                 self._update_speaker()
