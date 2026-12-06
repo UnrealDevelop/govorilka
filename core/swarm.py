@@ -9,7 +9,7 @@ from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
 
 from .crashlog import log_exception
 from .events import post
-from .media import MicTrack, Speaker, MixerTrack
+from .media import MicTrack, Speaker, MixerTrack, TapTrack, QueueTrack
 from .protocol import TEXT, decode, encode
 from .rooms import RoomBook, RoomError
 from .tickets import decode_ticket, encode_ticket
@@ -50,9 +50,8 @@ class Swarm:
         self.in_device = in_device
         self.out_device = out_device
 
-        # Хранилища для группового звонка
-        self.incoming_tracks = {}  # peer_id -> MediaStreamTrack
-        self.muted_peers = set()   # peer_id, которым заглушили звук
+        self.incoming_taps = {}  # peer_id -> TapTrack
+        self.muted_peers = set() # peer_id, которым заглушили звук
 
     def _new_pc(self):
         servers = [
@@ -80,22 +79,33 @@ class Swarm:
         return self.speaker
 
     def _update_speaker(self):
-        """Обновляет микс для наушников хоста (исключая заглушенных)."""
         if self.speaker is None:
             return
-        active_tracks = [
-            tr for pid, tr in self.incoming_tracks.items()
-            if pid not in self.muted_peers
-        ]
+        active_tracks = []
+        for pid, tap in self.incoming_taps.items():
+            if pid not in self.muted_peers:
+                active_tracks.append(QueueTrack(tap.subscribe()))
         self.speaker.attach_many(active_tracks)
 
     def _get_mix_for_guest(self, guest_peer_id):
         """Создает исходящий микс для конкретного гостя (его голос исключен)."""
         sources = [self._mic_track()]
-        for pid, track in self.incoming_tracks.items():
+        for pid, tap in self.incoming_taps.items():
             if pid != guest_peer_id and pid not in self.muted_peers:
-                sources.append(track)
+                sources.append(QueueTrack(tap.subscribe()))
         return MixerTrack(sources)
+
+    def _refresh_guest_mixers(self):
+        """Обновляет миксы у всех гостей (когда подключается новый)."""
+        room = self.book.get(self._diag_room)
+        if not room or not room.is_host:
+            return
+        for pid, handle in room.peers.items():
+            for transceiver in handle.pc.getTransceivers():
+                if transceiver.kind == "audio" and transceiver.sender:
+                    new_track = self._get_mix_for_guest(pid)
+                    transceiver.sender.replaceTrack(new_track)
+                    break
 
     def _post_diag(self, text):
         if self._diag_room is not None:
@@ -138,12 +148,12 @@ class Swarm:
             self.mic.set_muted(self._muted)
 
     def mute_peer(self, peer_id, muted):
-        """Заглушить конкретного гостя."""
         if muted:
             self.muted_peers.add(peer_id)
         else:
             self.muted_peers.discard(peer_id)
         self._update_speaker()
+        self._refresh_guest_mixers()
         post(self.events, "mute_peer_state", peer_id=peer_id, muted=muted)
 
     async def create_room(self):
@@ -159,7 +169,7 @@ class Swarm:
             raise RoomError("комната уже заполнена (максимум 3 гостя)")
             
         pc = self._new_pc()
-        # Временный трек (будет заменен при подключении гостя)
+        # Используем динамический MixerTrack
         pc.addTrack(MixerTrack([self._mic_track()]))
         
         inv_id = uuid.uuid4().hex[:12]
@@ -228,7 +238,6 @@ class Swarm:
             handle.send_raw(raw)
 
     async def delete_room(self, room_id):
-        """Полное закрытие комнаты."""
         room = self.book.get(room_id)
         if room is None:
             raise RoomError(f"комната {room_id} не найдена")
@@ -246,7 +255,7 @@ class Swarm:
                 self.pending.pop(inv_id, None)
                 
         self.book.remove(room_id)
-        self.incoming_tracks.clear()
+        self.incoming_taps.clear()
         self.muted_peers.clear()
         self._update_speaker()
 
@@ -284,11 +293,10 @@ class Swarm:
         @pc.on("track")
         def _on_track(track):
             if track.kind == "audio":
-                self.incoming_tracks[handle.peer_id] = track
+                tap = TapTrack(track)
+                self.incoming_taps[handle.peer_id] = tap
                 self._update_speaker()
-                # Пересоздаем исходящие треки для всех гостей, включая нового
-                # (В WebRTC это сложно сделать на лету, поэтому мы делаем это
-                # при установке соединения, а текущий трек просто добавится в микс)
+                self._refresh_guest_mixers()
                 post(self.events, "peer_joined", room_id=handle.room_id, peer_id=handle.peer_id)
 
         @pc.on("connectionstatechange")
@@ -299,26 +307,26 @@ class Swarm:
                 self._diag_room = handle.room_id
                 self._start_audio()
             elif pc.connectionState in ("failed", "closed", "disconnected"):
-                self.incoming_tracks.pop(handle.peer_id, None)
+                self.incoming_taps.pop(handle.peer_id, None)
                 self.muted_peers.discard(handle.peer_id)
                 self._update_speaker()
+                self._refresh_guest_mixers()
                 post(self.events, "peer_left", room_id=handle.room_id, peer_id=handle.peer_id)
 
     def _wire_channel(self, handle, channel):
         @channel.on("open")
         def _on_open():
-            # Хост должен заменить временный трек на индивидуальный микс
             if self.book.get(handle.room_id) and self.book.get(handle.room_id).is_host:
-                # Находим отправителя (transceiver) для аудио
-                for transceiver in handle.pc.getTransceivers():
-                    if transceiver.kind == "audio" and transceiver.sender:
-                        # Заменяем трек на микс, где нет голоса этого гостя
-                        new_track = self._get_mix_for_guest(handle.peer_id)
-                        transceiver.sender.replaceTrack(new_track)
-                        break
-
-            post(self.events, "peer_joined", room_id=handle.room_id,
-                 peer_id=handle.peer_id)
+                try:
+                    for transceiver in handle.pc.getTransceivers():
+                        if transceiver.kind == "audio" and transceiver.sender:
+                            new_track = self._get_mix_for_guest(handle.peer_id)
+                            transceiver.sender.replaceTrack(new_track)
+                            break
+                except Exception as e:
+                    log_exception(context="Ошибка при replaceTrack в _on_open")
+            
+            post(self.events, "peer_joined", room_id=handle.room_id, peer_id=handle.peer_id)
 
         @channel.on("message")
         def _on_message(raw):
