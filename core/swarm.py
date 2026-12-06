@@ -1,4 +1,4 @@
-"""Swarm — обязательный фасад над WebRTC (этап 4: групповой звонок)."""
+"""Swarm — обязательный фасад над WebRTC (откат к этапу 3 + защита)."""
 
 import asyncio
 import itertools
@@ -6,13 +6,10 @@ import uuid
 
 from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
                     RTCSessionDescription)
-# Импортируем MediaRelay оттуда, откуда нужно
-from aiortc.contrib.media import MediaRelay
 
 from .crashlog import log_exception
 from .events import post
-# Убрали TapTrack и QueueTrack, оставили только то, что реально используется
-from .media import MicTrack, Speaker, MixerTrack
+from .media import MicTrack, Speaker
 from .protocol import TEXT, decode, encode
 from .rooms import RoomBook, RoomError
 from .tickets import decode_ticket, encode_ticket
@@ -43,7 +40,6 @@ class Swarm:
         self._seq = itertools.count(1)
         self.swarm_id = uuid.uuid4().hex[:12]
         
-        self.relay = MediaRelay()
         self.mic = None
         self.speaker = None
         self._muted = False
@@ -53,9 +49,6 @@ class Swarm:
         self._audio_started = False
         self.in_device = in_device
         self.out_device = out_device
-
-        self.incoming_tracks = {}  # peer_id -> MediaStreamTrack (уже через relay)
-        self.muted_peers = set()
 
     def _new_pc(self):
         servers = [
@@ -82,15 +75,6 @@ class Swarm:
             self.speaker.set_device(self.out_device)
         return self.speaker
 
-    def _update_speaker(self):
-        if self.speaker is None:
-            return
-        active_tracks = [
-            tr for pid, tr in self.incoming_tracks.items()
-            if pid not in self.muted_peers
-        ]
-        self.speaker.attach_many(active_tracks)
-
     def _post_diag(self, text):
         if self._diag_room is not None:
             post(self.events, "text", room_id=self._diag_room,
@@ -107,6 +91,56 @@ class Swarm:
         self._audio_started = True
         if self._diag_task is None:
             self._diag_task = asyncio.get_running_loop().create_task(self._diag_loop())
+
+    async def _diag_loop(self):
+        try:
+            while True:
+                await asyncio.sleep(DIAG_INTERVAL)
+                if self._diag_room is None:
+                    continue
+                if self.book.get(self._diag_room) is None:
+                    continue
+                notes = []
+                for obj, label in ((self.mic, "захват"), (self.speaker, "вывод")):
+                    if obj is not None and obj.stream_active() is not True:
+                        for line in obj.restart():
+                            notes.append(f"[{label}] {line}")
+                
+                if self.mic is not None:
+                    cap, cap_err = self.mic.capture_stats()
+                    lvl = self.mic.capture_level()
+                    cap_active = self.mic.stream_active()
+                    mic_note = self.mic.last_error or self.mic.open_error
+                    mic_restarts = self.mic.restarts
+                    calls, got = self.mic.recv_stats()
+                else:
+                    cap, cap_err, lvl, cap_active = -1, -1, 0.0, None
+                    mic_note, mic_restarts, calls, got = "", 0, -1, -1
+                
+                if self.speaker is not None:
+                    rec, rlvl = self.speaker.stats()
+                    out_active = self.speaker.stream_active()
+                    out_note = self.speaker.last_error or self.speaker.open_error
+                    play_err = self.speaker.play_errors
+                    attached = self.speaker.attached
+                else:
+                    rec, rlvl, out_active, out_note, play_err = -1, 0.0, None, "", -1
+                    attached = False
+                
+                text = (f"диагностика: захват активен {cap_active} · кадров {cap} "
+                        f"(ошибок {cap_err}, перезапусков {mic_restarts}) · уровень "
+                        f"{lvl:.2f} · запросов трека {calls} (с кадром {got}) · "
+                        f"трек подключен {attached} · вывод активен {out_active} "
+                        f"(ошибок вывода {play_err}) · от собеседника {rec} · "
+                        f"громкость {rlvl:.2f}")
+                for note in (mic_note, out_note, *notes):
+                    if note:
+                        text += f" · {note}"
+                self._post_diag(text)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log_exception(context="Диагностика аудио остановлена")
 
     def set_devices(self, in_device, out_device):
         self.in_device = in_device
@@ -132,12 +166,8 @@ class Swarm:
             self.mic.set_muted(self._muted)
 
     def mute_peer(self, peer_id, muted):
-        if muted:
-            self.muted_peers.add(peer_id)
-        else:
-            self.muted_peers.discard(peer_id)
-        self._update_speaker()
-        post(self.events, "mute_peer_state", peer_id=peer_id, muted=muted)
+        # Заглушка для совместимости с UI этапа 4
+        pass
 
     async def create_room(self):
         return self.book.create(is_host=True).room_id
@@ -148,13 +178,15 @@ class Swarm:
             raise RoomError(f"комната {room_id} не найдена")
         if not room.is_host:
             raise RoomError("приглашения создаёт только хост")
-        if len(room.peers) >= 3:
-            raise RoomError("комната уже заполнена (максимум 3 гостя)")
-            
-        pc = self._new_pc()
         
-        mixer = MixerTrack(self)
-        pc.addTrack(mixer)
+        # ЗАЩИТА: не даем создать второе соединение (ограничение этапа 3)
+        if len(room.peers) > 0:
+            raise RoomError("в режиме 1-на-1 комната может содержать только одного гостя")
+        if any(h.room_id == room_id for h in self.pending.values()):
+            raise RoomError("уже есть активное приглашение для этой комнаты")
+
+        pc = self._new_pc()
+        pc.addTrack(self._mic_track())
         
         inv_id = uuid.uuid4().hex[:12]
         handle = PeerHandle(peer_id=None, room_id=room_id, pc=pc)
@@ -209,11 +241,6 @@ class Swarm:
         room = self.book.get(handle.room_id)
         handle.peer_id = t["peer_id"]
         room.add_peer(handle.peer_id, handle)
-        
-        for transceiver in handle.pc.getTransceivers():
-            if transceiver.kind == "audio" and transceiver.sender and transceiver.sender.track:
-                if isinstance(transceiver.sender.track, MixerTrack):
-                    transceiver.sender.track.guest_peer_id = handle.peer_id
 
         await handle.pc.setRemoteDescription(
             RTCSessionDescription(sdp=t["answer"]["sdp"], type="answer")
@@ -228,6 +255,10 @@ class Swarm:
             handle.send_raw(raw)
 
     async def delete_room(self, room_id):
+        # Связываем вызов из UI этапа 4 со старым методом закрытия
+        await self.close_room(room_id)
+
+    async def close_room(self, room_id):
         room = self.book.get(room_id)
         if room is None:
             raise RoomError(f"комната {room_id} не найдена")
@@ -245,9 +276,6 @@ class Swarm:
                 self.pending.pop(inv_id, None)
                 
         self.book.remove(room_id)
-        self.incoming_tracks.clear()
-        self.muted_peers.clear()
-        self._update_speaker()
 
         for h in handles:
             try:
@@ -283,9 +311,7 @@ class Swarm:
         @pc.on("track")
         def _on_track(track):
             if track.kind == "audio":
-                relayed_track = self.relay.subscribe(track)
-                self.incoming_tracks[handle.peer_id] = relayed_track
-                self._update_speaker()
+                self._speaker().attach(track)
                 post(self.events, "peer_joined", room_id=handle.room_id, peer_id=handle.peer_id)
 
         @pc.on("connectionstatechange")
@@ -296,9 +322,6 @@ class Swarm:
                 self._diag_room = handle.room_id
                 self._start_audio()
             elif pc.connectionState in ("failed", "closed", "disconnected"):
-                self.incoming_tracks.pop(handle.peer_id, None)
-                self.muted_peers.discard(handle.peer_id)
-                self._update_speaker()
                 post(self.events, "peer_left", room_id=handle.room_id, peer_id=handle.peer_id)
 
     def _wire_channel(self, handle, channel):
