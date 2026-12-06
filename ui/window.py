@@ -1,304 +1,421 @@
-"""Минимальный UI этапа 1-2 (tkinter). Оставлен для обратной совместимости;
-на этапе 3 основной интерфейс — ui/main_window.py (PySide6).
+"""Полный UI на PySide6 (этап 4: групповой звонок)."""
 
-UI не знает о WebRTC: шлёт команды в очередь и разбирает события.
-"""
-
-import asyncio
 import queue
 import threading
 
-import tkinter as tk
-from tkinter import scrolledtext, ttk
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QCheckBox,
+    QSlider, QGroupBox, QListWidget, QListWidgetItem, QMessageBox
+)
 
 from core.crashlog import guard, log_exception
 from core.events import post
 from core.logic import Logic, DEFAULT_LEVEL
-from core.privacy import PrivacyLevel, ice_servers_for
+from core.privacy import PrivacyLevel
 from core.rooms import RoomError
-from core.swarm import Swarm
-from core.tickets import decode_ticket
-
-PREVIEW_LEN = 60
 
 
-def preview(text, limit=PREVIEW_LEN):
-    """Короткое читаемое превью длинного тикета."""
+def preview(text, limit=60):
     if len(text) <= limit:
         return text
     return f"{text[:limit]} … (всего {len(text)} символов)"
 
 
-def run_app(build_window):
-    commands = queue.Queue()
-    events = queue.Queue()
-    logic = Logic(commands, events)
-    threading.Thread(target=logic.run_blocking, daemon=True).start()
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Govorilka")
+        self.resize(950, 750)
 
-    window = build_window()
-    nb = ttk.Notebook(window)
-    nb.pack(fill="both", expand=True)
+        self.commands = queue.Queue()
+        self.events = queue.Queue()
+        self.logic = Logic(self.commands, self.events)
+        self.logic_thread = threading.Thread(target=self.logic.run_blocking, daemon=True)
+        self.logic_thread.start()
 
-    room_ids = {"host": None, "guest": None}
-    chats = {}
-    ticket_text = {"value": ""}
-    answer_text = {"value": ""}
-    mute_state = {"muted": False}
-    mute_buttons = []
+        self.room_ids = {"host": None, "guest": None}
+        self.chats = {}
+        self.ticket_text = ""
+        self.answer_text = ""
+        self.mute_state = False
+        self.mute_buttons = []
+        self.peer_items = {} # peer_id -> QListWidgetItem (для вкладки хоста)
+        self.peer_mute_btns = {} # peer_id -> QPushButton
 
-    host_frame = ttk.Frame(nb)
-    guest_frame = ttk.Frame(nb)
-    nb.add(host_frame, text="Хост")
-    nb.add(guest_frame, text="Гость")
+        self._build_ui()
+        self._start_polling()
+        self.commands.put({"kind": "list_devices"})
 
-    def copy_text(text, note=None):
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+
+        # Устройства
+        dev_group = QGroupBox("Устройства")
+        dev_layout = QHBoxLayout(dev_group)
+        dev_layout.addWidget(QLabel("Микрофон:"))
+        self.mic_box = QComboBox()
+        self.mic_box.addItem("По умолчанию", None)
+        dev_layout.addWidget(self.mic_box, 1)
+        dev_layout.addWidget(QLabel("Динамики:"))
+        self.spk_box = QComboBox()
+        self.spk_box.addItem("По умолчанию", None)
+        dev_layout.addWidget(self.spk_box, 1)
+        self.mic_box.currentIndexChanged.connect(self._apply_devices)
+        self.spk_box.currentIndexChanged.connect(self._apply_devices)
+        main_layout.addWidget(dev_group)
+
+        # Вкладки
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs, 1)
+        self.host_tab = QWidget()
+        self.guest_tab = QWidget()
+        self.tabs.addTab(self.host_tab, "Хост")
+        self.tabs.addTab(self.guest_tab, "Гость")
+        self._build_host_tab()
+        self._build_guest_tab()
+        self._build_settings_tab()
+
+    def _build_host_tab(self):
+        layout = QHBoxLayout(self.host_tab)
+        
+        # Левая колонка (чат и приглашения)
+        left_col = QVBoxLayout()
+        layout.addLayout(left_col, 2)
+
+        self.host_status = QLabel("комната не создана")
+        left_col.addWidget(self.host_status)
+
+        row1 = QHBoxLayout()
+        btn_create = QPushButton("Создать комнату")
+        btn_create.clicked.connect(guard(lambda: self.commands.put({"kind": "create_room"})))
+        row1.addWidget(btn_create)
+        btn_new_inv = QPushButton("Новое приглашение")
+        btn_new_inv.clicked.connect(guard(self._new_invitation))
+        row1.addWidget(btn_new_inv)
+        left_col.addLayout(row1)
+
+        btn_mute = QPushButton("Выключить микрофон")
+        btn_mute.clicked.connect(guard(self._toggle_mute))
+        self.mute_buttons.append(btn_mute)
+        left_col.addWidget(btn_mute)
+
+        left_col.addWidget(QLabel("Приглашение для гостя:"))
+        inv_row = QHBoxLayout()
+        self.inv_preview = QLineEdit()
+        self.inv_preview.setReadOnly(True)
+        inv_row.addWidget(self.inv_preview, 1)
+        btn_copy_inv = QPushButton("Скопировать")
+        btn_copy_inv.clicked.connect(guard(lambda: self._copy_text(
+            self.ticket_text, "приглашение скопировано", self.host_status)))
+        inv_row.addWidget(btn_copy_inv)
+        left_col.addLayout(inv_row)
+
+        left_col.addWidget(QLabel("Ответ гостя:"))
+        ans_row = QHBoxLayout()
+        self.ans_entry = QLineEdit()
+        ans_row.addWidget(self.ans_entry, 1)
+        btn_paste_ans = QPushButton("Вставить")
+        btn_paste_ans.clicked.connect(guard(lambda: self._paste_into(self.ans_entry)))
+        ans_row.addWidget(btn_paste_ans)
+        btn_add_ans = QPushButton("Принять")
+        btn_add_ans.clicked.connect(guard(self._add_answer))
+        ans_row.addWidget(btn_add_ans)
+        left_col.addLayout(ans_row)
+
+        self.host_chat = QTextEdit()
+        self.host_chat.setReadOnly(True)
+        left_col.addWidget(self.host_chat, 1)
+
+        send_row = QHBoxLayout()
+        self.host_entry = QLineEdit()
+        self.host_entry.returnPressed.connect(guard(self._send_host))
+        send_row.addWidget(self.host_entry, 1)
+        btn_send = QPushButton("Отправить")
+        btn_send.clicked.connect(guard(self._send_host))
+        send_row.addWidget(btn_send)
+        left_col.addLayout(send_row)
+
+        # Правая колонка (участники)
+        right_col = QVBoxLayout()
+        layout.addLayout(right_col, 1)
+        right_col.addWidget(QLabel("<b>Участники</b>"))
+        self.peer_list = QListWidget()
+        right_col.addWidget(self.peer_list, 1)
+
+        btn_delete = QPushButton("Удалить комнату")
+        btn_delete.setStyleSheet("background-color: #d32f2f; color: white; font-weight: bold;")
+        btn_delete.clicked.connect(guard(self._delete_room))
+        right_col.addWidget(btn_delete)
+
+    def _build_guest_tab(self):
+        layout = QVBoxLayout(self.guest_tab)
+        self.guest_status = QLabel("приглашение не получено")
+        layout.addWidget(self.guest_status)
+
+        btn_mute = QPushButton("Выключить микрофон")
+        btn_mute.clicked.connect(guard(self._toggle_mute))
+        self.mute_buttons.append(btn_mute)
+        layout.addWidget(btn_mute)
+
+        layout.addWidget(QLabel("Приглашение хоста:"))
+        inv_row = QHBoxLayout()
+        self.inv_entry = QLineEdit()
+        inv_row.addWidget(self.inv_entry, 1)
+        btn_paste_inv = QPushButton("Вставить")
+        btn_paste_inv.clicked.connect(guard(lambda: self._paste_into(self.inv_entry)))
+        inv_row.addWidget(btn_paste_inv)
+        btn_connect = QPushButton("Подключиться")
+        btn_connect.clicked.connect(guard(self._connect))
+        inv_row.addWidget(btn_connect)
+        layout.addLayout(inv_row)
+
+        layout.addWidget(QLabel("Ответ для хоста:"))
+        ans_row = QHBoxLayout()
+        self.ans_preview = QLineEdit()
+        self.ans_preview.setReadOnly(True)
+        ans_row.addWidget(self.ans_preview, 1)
+        btn_copy_ans = QPushButton("Скопировать")
+        btn_copy_ans.clicked.connect(guard(lambda: self._copy_text(
+            self.answer_text, "ответ скопирован", self.guest_status)))
+        ans_row.addWidget(btn_copy_ans)
+        layout.addLayout(ans_row)
+
+        self.guest_chat = QTextEdit()
+        self.guest_chat.setReadOnly(True)
+        layout.addWidget(self.guest_chat, 1)
+
+        send_row = QHBoxLayout()
+        self.guest_entry = QLineEdit()
+        self.guest_entry.returnPressed.connect(guard(self._send_guest))
+        send_row.addWidget(self.guest_entry, 1)
+        btn_send = QPushButton("Отправить")
+        btn_send.clicked.connect(guard(self._send_guest))
+        send_row.addWidget(btn_send)
+        layout.addLayout(send_row)
+
+    def _build_settings_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        group_priv = QGroupBox("Приватность соединения")
+        priv_layout = QVBoxLayout(group_priv)
+        self.privacy_slider = QSlider(Qt.Horizontal)
+        self.privacy_slider.setMinimum(0)
+        self.privacy_slider.setMaximum(2)
+        self.privacy_slider.setValue(1)
+        self.privacy_slider.setTickPosition(QSlider.TicksBelow)
+        self.privacy_slider.setTickInterval(1)
+        self.privacy_slider.valueChanged.connect(self._privacy_changed)
+        priv_layout.addWidget(self.privacy_slider)
+        self.privacy_desc = QLabel()
+        priv_layout.addWidget(self.privacy_desc)
+        self._update_privacy_desc(1)
+        layout.addWidget(group_priv)
+
+        self.storage_check = QCheckBox("Хранить данные на диске")
+        self.storage_check.setChecked(False)
+        self.storage_check.stateChanged.connect(self._storage_toggled)
+        layout.addWidget(self.storage_check)
+
+        self.storage_note = QLabel("В режиме «полная» хранение данных недоступно.")
+        self.storage_note.setStyleSheet("color: gray;")
+        layout.addWidget(self.storage_note)
+        layout.addStretch(1)
+        self.tabs.addTab(tab, "Настройки")
+
+    def _new_invitation(self):
+        if self.room_ids["host"]:
+            self.commands.put({"kind": "new_invitation", "room_id": self.room_ids["host"]})
+
+    def _toggle_mute(self):
+        self.mute_state = not self.mute_state
+        self.commands.put({"kind": "mute", "muted": self.mute_state})
+        label = "Включить микрофон" if self.mute_state else "Выключить микрофон"
+        for btn in self.mute_buttons:
+            btn.setText(label)
+
+    def _copy_text(self, text, note=None, status_label=None):
         if text:
-            window.clipboard_clear()
-            window.clipboard_append(text)
-            if note:
-                note()
+            QApplication.clipboard().setText(text)
+            if note and status_label:
+                status_label.setText(note)
 
-    def paste_into(entry):
-        try:
-            text = window.clipboard_get()
-        except tk.TclError:
-            return
-        entry.delete(0, "end")
-        entry.insert(0, text)
+    def _paste_into(self, entry):
+        text = QApplication.clipboard().text()
+        if text:
+            entry.setText(text)
 
-    def set_preview(widget, text):
-        widget.config(state="normal")
-        widget.delete(0, "end")
-        widget.insert(0, preview(text))
-        widget.config(state="readonly")
+    def _add_answer(self):
+        text = self.ans_entry.text().strip()
+        if text:
+            self.commands.put({"kind": "add_answer", "answer": text})
+            self.ans_entry.clear()
 
-    def toggle_mute():
-        mute_state["muted"] = not mute_state["muted"]
-        commands.put({"kind": "mute", "muted": mute_state["muted"]})
-        label = "Включить микрофон" if mute_state["muted"] else "Выключить микрофон"
-        for btn in mute_buttons:
-            btn.config(text=label)
+    def _connect(self):
+        ticket = self.inv_entry.text().strip()
+        if ticket:
+            self.commands.put({"kind": "accept_invitation", "ticket": ticket})
 
-    # --- выбор устройств ---
-    device_frame = ttk.Frame(window)
-    device_frame.pack(fill="x", padx=6, pady=2)
-    ttk.Label(device_frame, text="Микрофон:").pack(side="left")
-    mic_box = ttk.Combobox(device_frame, state="readonly", width=42)
-    mic_box.pack(side="left", padx=4)
-    ttk.Label(device_frame, text="Динамики:").pack(side="left", padx=(10, 0))
-    spk_box = ttk.Combobox(device_frame, state="readonly", width=42)
-    spk_box.pack(side="left", padx=4)
+    def _send_host(self):
+        text = self.host_entry.text().strip()
+        if text and self.room_ids["host"]:
+            self.commands.put({"kind": "broadcast", "room_id": self.room_ids["host"], "text": text})
+            self._log_chat(self.host_chat, f"[Я] {text}")
+            self.host_entry.clear()
 
-    device_index = {"in": {"По умолчанию": None}, "out": {"По умолчанию": None}}
+    def _send_guest(self):
+        text = self.guest_entry.text().strip()
+        if text and self.room_ids["guest"]:
+            self.commands.put({"kind": "broadcast", "room_id": self.room_ids["guest"], "text": text})
+            self._log_chat(self.guest_chat, f"[Я] {text}")
+            self.guest_entry.clear()
 
-    def apply_devices(_event=None):
-        commands.put({
+    def _delete_room(self):
+        if self.room_ids["host"]:
+            self.commands.put({"kind": "delete_room", "room_id": self.room_ids["host"]})
+            self.room_ids["host"] = None
+            self.peer_list.clear()
+            self.peer_items.clear()
+            self.peer_mute_btns.clear()
+            self.host_status.setText("комната удалена")
+            self._log_chat(self.host_chat, "*** комната удалена")
+
+    def _toggle_peer_mute(self, peer_id):
+        btn = self.peer_mute_btns.get(peer_id)
+        if btn:
+            muted = btn.isChecked()
+            self.commands.put({"kind": "mute_peer", "peer_id": peer_id, "muted": muted})
+
+    def _apply_devices(self):
+        self.commands.put({
             "kind": "set_devices",
-            "in_device": device_index["in"].get(mic_box.get()),
-            "out_device": device_index["out"].get(spk_box.get()),
+            "in_device": self.mic_box.currentData(),
+            "out_device": self.spk_box.currentData(),
         })
 
-    mic_box.bind("<<ComboboxSelected>>", apply_devices)
-    spk_box.bind("<<ComboboxSelected>>", apply_devices)
-    commands.put({"kind": "list_devices"})
+    def _privacy_changed(self, value):
+        levels = [PrivacyLevel.FULL, PrivacyLevel.RESTRICTED, PrivacyLevel.LOW]
+        self.logic.level = levels[value]
+        self._update_privacy_desc(value)
+        self._update_storage_state()
 
-    # --- вкладка хоста ---
-    host_status = ttk.Label(host_frame, text="комната не создана")
-    host_status.pack(anchor="w", padx=6, pady=2)
+    def _update_privacy_desc(self, value):
+        desc = [
+            "Полная: без сторонних серверов. Соединение только в локальной сети.",
+            "Ограниченная: публичные STUN-серверы узнают внешний IP.",
+            "Низкая: публичные TURN-серверы как запасной вариант.",
+        ]
+        self.privacy_desc.setText(desc[value])
 
-    host_row1 = ttk.Frame(host_frame)
-    host_row1.pack(fill="x", padx=6)
-    ttk.Button(host_row1, text="Создать комнату",
-               command=guard(lambda: commands.put({"kind": "create_room"}))
-               ).pack(side="left")
+    def _storage_toggled(self, state):
+        pass
 
-    def new_invitation():
-        if room_ids["host"]:
-            commands.put({"kind": "new_invitation", "room_id": room_ids["host"]})
+    def _update_storage_state(self):
+        if self.privacy_slider.value() == 0:
+            self.storage_check.setEnabled(False)
+            self.storage_check.setStyleSheet("text-decoration: line-through; color: gray;")
+            self.storage_note.setText("недоступно в полной приватности")
+            self.storage_note.setStyleSheet("color: red;")
+        else:
+            self.storage_check.setEnabled(True)
+            self.storage_check.setStyleSheet("")
+            self.storage_note.setText("")
+            self.storage_note.setStyleSheet("color: gray;")
 
-    ttk.Button(host_row1, text="Новое приглашение (ещё гостю)",
-               command=guard(new_invitation)).pack(side="left", padx=4)
+    def _start_polling(self):
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._poll_events)
+        self.timer.start(100)
 
-    mute_btn_host = ttk.Button(host_frame, text="Выключить микрофон",
-                               command=guard(toggle_mute))
-    mute_btn_host.pack(anchor="w", padx=6, pady=2)
-    mute_buttons.append(mute_btn_host)
-
-    ttk.Label(host_frame, text="Приглашение для гостя:").pack(anchor="w", padx=6, pady=(6, 0))
-    inv_row = ttk.Frame(host_frame)
-    inv_row.pack(fill="x", padx=6)
-    inv_preview = ttk.Entry(inv_row, state="readonly")
-    inv_preview.pack(side="left", fill="x", expand=True)
-    ttk.Button(inv_row, text="Скопировать приглашение",
-               command=guard(lambda: copy_text(
-                   ticket_text["value"],
-                   note=lambda: host_status.config(
-                       text="приглашение скопировано — отправьте его гостю")))
-               ).pack(side="left", padx=4)
-
-    ttk.Label(host_frame, text="Ответ гостя:").pack(anchor="w", padx=6, pady=(6, 0))
-    ans_row = ttk.Frame(host_frame)
-    ans_row.pack(fill="x", padx=6)
-    ans_entry = ttk.Entry(ans_row)
-    ans_entry.pack(side="left", fill="x", expand=True)
-    ttk.Button(ans_row, text="Вставить ответ",
-               command=guard(lambda: paste_into(ans_entry))).pack(side="left", padx=2)
-
-    def add_answer():
-        commands.put({"kind": "add_answer", "answer": ans_entry.get().strip()})
-        ans_entry.delete(0, "end")
-
-    ttk.Button(ans_row, text="Принять ответ",
-               command=guard(add_answer)).pack(side="left")
-
-    host_chat = scrolledtext.ScrolledText(host_frame, height=10, state="disabled")
-    host_chat.pack(fill="both", expand=True, padx=6, pady=4)
-
-    host_row2 = ttk.Frame(host_frame)
-    host_row2.pack(fill="x", padx=6, pady=4)
-    host_entry = ttk.Entry(host_row2)
-    host_entry.pack(side="left", fill="x", expand=True)
-
-    def send_host(event=None):
-        text = host_entry.get().strip()
-        if text and room_ids["host"]:
-            commands.put({"kind": "broadcast", "room_id": room_ids["host"], "text": text})
-            host_entry.delete(0, "end")
-
-    ttk.Button(host_row2, text="Отправить",
-               command=guard(send_host)).pack(side="left", padx=4)
-    host_entry.bind("<Return>", send_host)
-
-    # --- вкладка гостя ---
-    guest_status = ttk.Label(guest_frame, text="приглашение не получено")
-    guest_status.pack(anchor="w", padx=6, pady=2)
-
-    mute_btn_guest = ttk.Button(guest_frame, text="Выключить микрофон",
-                                command=guard(toggle_mute))
-    mute_btn_guest.pack(anchor="w", padx=6, pady=2)
-    mute_buttons.append(mute_btn_guest)
-
-    ttk.Label(guest_frame, text="Приглашение хоста:").pack(anchor="w", padx=6)
-    inv_row2 = ttk.Frame(guest_frame)
-    inv_row2.pack(fill="x", padx=6)
-    inv_entry = ttk.Entry(inv_row2)
-    inv_entry.pack(side="left", fill="x", expand=True)
-    ttk.Button(inv_row2, text="Вставить приглашение",
-               command=guard(lambda: paste_into(inv_entry))).pack(side="left", padx=2)
-
-    def connect():
-        commands.put({"kind": "accept_invitation", "ticket": inv_entry.get().strip()})
-
-    ttk.Button(inv_row2, text="Подключиться",
-               command=guard(connect)).pack(side="left")
-
-    ttk.Label(guest_frame, text="Ответ для хоста — верните эту строку хосту:").pack(
-        anchor="w", padx=6, pady=(6, 0))
-    ans_row2 = ttk.Frame(guest_frame)
-    ans_row2.pack(fill="x", padx=6)
-    ans_preview = ttk.Entry(ans_row2, state="readonly")
-    ans_preview.pack(side="left", fill="x", expand=True)
-    ttk.Button(ans_row2, text="Скопировать ответ",
-               command=guard(lambda: copy_text(
-                   answer_text["value"],
-                   note=lambda: guest_status.config(
-                       text="ответ скопирован — верните эту строку хосту")))
-               ).pack(side="left", padx=4)
-
-    guest_chat = scrolledtext.ScrolledText(guest_frame, height=10, state="disabled")
-    guest_chat.pack(fill="both", expand=True, padx=6, pady=4)
-
-    guest_row = ttk.Frame(guest_frame)
-    guest_row.pack(fill="x", padx=6, pady=4)
-    guest_entry = ttk.Entry(guest_row)
-    guest_entry.pack(side="left", fill="x", expand=True)
-
-    def send_guest(event=None):
-        text = guest_entry.get().strip()
-        if text and room_ids["guest"]:
-            commands.put({"kind": "broadcast", "room_id": room_ids["guest"], "text": text})
-            guest_entry.delete(0, "end")
-
-    ttk.Button(guest_row, text="Отправить",
-               command=guard(send_guest)).pack(side="left", padx=4)
-    guest_entry.bind("<Return>", send_guest)
-
-    def log_chat(chat, line):
-        chat.configure(state="normal")
-        chat.insert("end", line + "\n")
-        chat.see("end")
-        chat.configure(state="disabled")
-
-    def poll():
+    def _poll_events(self):
         try:
             while True:
-                ev = events.get_nowait()
-                k = ev["kind"]
-                if k == "invitation":
-                    room_ids["host"] = ev["room_id"]
-                    chats[ev["room_id"]] = host_chat
-                    ticket_text["value"] = ev["ticket"]
-                    set_preview(inv_preview, ev["ticket"])
-                    host_status.config(
-                        text=f"комната {ev['room_id']} — отправьте приглашение гостю")
-                elif k == "answer_ticket":
-                    if ev["room_id"]:
-                        room_ids["guest"] = ev["room_id"]
-                        chats[ev["room_id"]] = guest_chat
-                        answer_text["value"] = ev["answer"]
-                        set_preview(ans_preview, ev["answer"])
-                        guest_status.config(text="ответ готов — верните эту строку хосту")
-                elif k == "status":
-                    if ev.get("tab") == "host":
-                        host_status.config(text=ev["text"])
-                elif k == "peer_joined":
-                    chat = chats.get(ev["room_id"])
-                    if chat:
-                        log_chat(chat, f"*** участник подключился ({ev['peer_id']})")
-                elif k == "conn_state":
-                    chat = chats.get(ev["room_id"])
-                    if chat:
-                        log_chat(chat, f"*** соединение: {ev['state']}")
-                elif k == "text":
-                    chat = chats.get(ev["room_id"])
-                    if chat:
-                        log_chat(chat, f"[{ev['peer_id']}] {ev['text']}")
-                elif k == "devices":
-                    for side, box, items in (
-                        ("in", mic_box, ev["inputs"]),
-                        ("out", spk_box, ev["outputs"]),
-                    ):
-                        device_index[side] = {"По умолчанию": None}
-                        device_index[side].update({n: i for i, n in items})
-                        box["values"] = ["По умолчанию"] + [n for _, n in items]
-                        if box.get() == "":
-                            box.set("По умолчанию")
-                elif k == "error":
-                    log_chat(host_chat, f"ОШИБКА: {ev['message']}")
-                    log_chat(guest_chat, f"ОШИБКА: {ev['message']}")
+                ev = self.events.get_nowait()
+                self._handle_event(ev)
         except queue.Empty:
             pass
-        window.after(100, poll)
 
-    # Ctrl+C/V/X по кодам клавиш (Windows)
-    if window.tk.call("tk", "windowingsystem") == "win32":
-        def bind_layout_safe(widget):
-            def handler(event):
-                if not (event.state & 0x0004):
-                    return
-                action = {67: "<<Copy>>", 86: "<<Paste>>", 88: "<<Cut>>"}.get(event.keycode)
-                if action is None:
-                    return
-                widget.event_generate(action)
-                return "break"
-            widget.bind("<KeyPress>", handler)
+    def _handle_event(self, ev):
+        k = ev["kind"]
+        if k == "invitation":
+            self.room_ids["host"] = ev["room_id"]
+            self.chats[ev["room_id"]] = self.host_chat
+            self.ticket_text = ev["ticket"]
+            self.inv_preview.setText(preview(ev["ticket"]))
+            self.host_status.setText(f"комната {ev['room_id']} — ждем гостей")
+        elif k == "answer_ticket":
+            if ev["room_id"]:
+                self.room_ids["guest"] = ev["room_id"]
+                self.chats[ev["room_id"]] = self.guest_chat
+                self.answer_text = ev["answer"]
+                self.ans_preview.setText(preview(ev["answer"]))
+                self.guest_status.setText("ответ готов — верните хосту")
+        elif k == "status":
+            if ev.get("tab") == "host":
+                self.host_status.setText(ev["text"])
+        elif k == "peer_joined":
+            chat = self.chats.get(ev["room_id"])
+            pid = ev['peer_id']
+            if chat:
+                self._log_chat(chat, f"*** участник подключился ({pid})")
+            if self.room_ids["host"] and pid not in self.peer_items:
+                # Добавляем в список UI
+                item = QListWidgetItem(f"Гость {pid}")
+                btn = QPushButton("Mute")
+                btn.setCheckable(True)
+                btn.clicked.connect(lambda checked, p=pid: self._toggle_peer_mute(p))
+                self.peer_list.addItem(item)
+                self.peer_list.setItemWidget(item, btn)
+                self.peer_items[pid] = item
+                self.peer_mute_btns[pid] = btn
+        elif k == "peer_left":
+            chat = self.chats.get(ev["room_id"])
+            pid = ev['peer_id']
+            if chat:
+                self._log_chat(chat, f"*** участник отключился ({pid})")
+            if pid in self.peer_items:
+                row = self.peer_list.row(self.peer_items[pid])
+                self.peer_list.takeItem(row)
+                del self.peer_items[pid]
+                del self.peer_mute_btns[pid]
+        elif k == "room_deleted":
+            self.room_ids["host"] = None
+            self.peer_list.clear()
+            self.peer_items.clear()
+            self.peer_mute_btns.clear()
+            self.host_status.setText("комната удалена")
+        elif k == "conn_state":
+            chat = self.chats.get(ev["room_id"])
+            if chat:
+                self._log_chat(chat, f"*** {ev['peer_id']}: соединение {ev['state']}")
+        elif k == "text":
+            chat = self.chats.get(ev["room_id"])
+            if chat:
+                self._log_chat(chat, f"[{ev['peer_id']}] {ev['text']}")
+        elif k == "devices":
+            self._fill_devices(ev["inputs"], ev["outputs"])
+        elif k == "error":
+            self._log_chat(self.host_chat, f"ОШИБКА: {ev['message']}")
+            self._log_chat(self.guest_chat, f"ОШИБКА: {ev['message']}")
 
-        for w in (inv_preview, ans_entry, host_chat, host_entry,
-                  inv_entry, ans_preview, guest_chat, guest_entry):
-            bind_layout_safe(w)
+    def _fill_devices(self, inputs, outputs):
+        self.mic_box.clear()
+        self.mic_box.addItem("По умолчанию", None)
+        for idx, name in inputs:
+            self.mic_box.addItem(name, idx)
+        self.spk_box.clear()
+        self.spk_box.addItem("По умолчанию", None)
+        for idx, name in outputs:
+            self.spk_box.addItem(name, idx)
 
-    def on_close():
-        swarm = logic.swarm
+    def _log_chat(self, chat, line):
+        chat.append(line)
+
+    def closeEvent(self, event):
+        swarm = self.logic.swarm
         if swarm is not None:
             try:
                 if swarm.mic is not None:
@@ -306,9 +423,5 @@ def run_app(build_window):
                 if swarm.speaker is not None:
                     swarm.speaker.close()
             except Exception:
-                log_exception(context="Ошибка при остановке звука перед выходом")
-        window.destroy()
-
-    window.protocol("WM_DELETE_WINDOW", on_close)
-    poll()
-    window.mainloop()
+                log_exception(context="Ошибка при остановке звука")
+        event.accept()
