@@ -185,48 +185,6 @@ class MicTrack(AudioStreamTrack):
             return make_frame(pad_frame(data), pts=pts)
 
 
-class TapTrack(AudioStreamTrack):
-    """Разветвитель: читает оригинальный трек ОДИН раз и раздает копии подписчикам."""
-    def __init__(self, original):
-        super().__init__()
-        self.original = original
-        self.queues = []
-        self._task = None
-
-    def subscribe(self) -> asyncio.Queue:
-        q = asyncio.Queue(maxsize=10)
-        self.queues.append(q)
-        if self._task is None:
-            self._task = asyncio.get_running_loop().create_task(self._run())
-        return q
-
-    async def _run(self):
-        while True:
-            try:
-                frame = await self.original.recv()
-                for q in self.queues:
-                    if q.full():
-                        q.get_nowait()
-                    q.put_nowait(frame)
-            except Exception:
-                for q in self.queues:
-                    q.put_nowait(None)
-                break
-
-
-class QueueTrack(AudioStreamTrack):
-    """Трек, который читает кадры из очереди (используется подписчиками TapTrack)."""
-    def __init__(self, queue):
-        super().__init__()
-        self.queue = queue
-
-    async def recv(self):
-        frame = await self.queue.get()
-        if frame is None:
-            raise MediaStreamError("End of stream")
-        return frame
-
-
 class MixerTrack(AudioStreamTrack):
     """Исходящий трек, который динамически микширует входящие потоки из Swarm."""
     kind = "audio"
@@ -236,18 +194,15 @@ class MixerTrack(AudioStreamTrack):
         self.swarm = swarm
         self.guest_peer_id = guest_peer_id
         self._sent_frames = 0
-        self._subscribed_queues = {}
 
     async def recv(self):
         frames_data = []
         sources = [self.swarm._mic_track()]
         
-        # Берем актуальные треки гостей на момент вызова
-        for pid, tap in self.swarm.incoming_taps.items():
+        # Динамически собираем актуальные треки гостей (кроме получателя)
+        for pid, track in self.swarm.incoming_tracks.items():
             if pid != self.guest_peer_id and pid not in self.swarm.muted_peers:
-                if pid not in self._subscribed_queues:
-                    self._subscribed_queues[pid] = tap.subscribe()
-                sources.append(QueueTrack(self._subscribed_queues[pid]))
+                sources.append(track)
         
         for track in sources:
             try:
