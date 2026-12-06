@@ -87,26 +87,6 @@ class Swarm:
                 active_tracks.append(QueueTrack(tap.subscribe()))
         self.speaker.attach_many(active_tracks)
 
-    def _get_mix_for_guest(self, guest_peer_id):
-        """Создает исходящий микс для конкретного гостя (его голос исключен)."""
-        sources = [self._mic_track()]
-        for pid, tap in self.incoming_taps.items():
-            if pid != guest_peer_id and pid not in self.muted_peers:
-                sources.append(QueueTrack(tap.subscribe()))
-        return MixerTrack(sources)
-
-    def _refresh_guest_mixers(self):
-        """Обновляет миксы у всех гостей (когда подключается новый)."""
-        room = self.book.get(self._diag_room)
-        if not room or not room.is_host:
-            return
-        for pid, handle in room.peers.items():
-            for transceiver in handle.pc.getTransceivers():
-                if transceiver.kind == "audio" and transceiver.sender:
-                    new_track = self._get_mix_for_guest(pid)
-                    transceiver.sender.replaceTrack(new_track)
-                    break
-
     def _post_diag(self, text):
         if self._diag_room is not None:
             post(self.events, "text", room_id=self._diag_room,
@@ -153,7 +133,6 @@ class Swarm:
         else:
             self.muted_peers.discard(peer_id)
         self._update_speaker()
-        self._refresh_guest_mixers()
         post(self.events, "mute_peer_state", peer_id=peer_id, muted=muted)
 
     async def create_room(self):
@@ -169,8 +148,8 @@ class Swarm:
             raise RoomError("комната уже заполнена (максимум 3 гостя)")
             
         pc = self._new_pc()
-        # Используем динамический MixerTrack
-        pc.addTrack(MixerTrack([self._mic_track()]))
+        # Добавляем динамический миксер
+        pc.addTrack(MixerTrack(self))
         
         inv_id = uuid.uuid4().hex[:12]
         handle = PeerHandle(peer_id=None, room_id=room_id, pc=pc)
@@ -225,6 +204,13 @@ class Swarm:
         room = self.book.get(handle.room_id)
         handle.peer_id = t["peer_id"]
         room.add_peer(handle.peer_id, handle)
+        
+        # Настраиваем миксер для этого гостя, чтобы он не слышал сам себя
+        for transceiver in handle.pc.getTransceivers():
+            if transceiver.kind == "audio" and transceiver.sender and transceiver.sender.track:
+                if isinstance(transceiver.sender.track, MixerTrack):
+                    transceiver.sender.track.guest_peer_id = handle.peer_id
+
         await handle.pc.setRemoteDescription(
             RTCSessionDescription(sdp=t["answer"]["sdp"], type="answer")
         )
@@ -296,7 +282,6 @@ class Swarm:
                 tap = TapTrack(track)
                 self.incoming_taps[handle.peer_id] = tap
                 self._update_speaker()
-                self._refresh_guest_mixers()
                 post(self.events, "peer_joined", room_id=handle.room_id, peer_id=handle.peer_id)
 
         @pc.on("connectionstatechange")
@@ -310,22 +295,11 @@ class Swarm:
                 self.incoming_taps.pop(handle.peer_id, None)
                 self.muted_peers.discard(handle.peer_id)
                 self._update_speaker()
-                self._refresh_guest_mixers()
                 post(self.events, "peer_left", room_id=handle.room_id, peer_id=handle.peer_id)
 
     def _wire_channel(self, handle, channel):
         @channel.on("open")
         def _on_open():
-            if self.book.get(handle.room_id) and self.book.get(handle.room_id).is_host:
-                try:
-                    for transceiver in handle.pc.getTransceivers():
-                        if transceiver.kind == "audio" and transceiver.sender:
-                            new_track = self._get_mix_for_guest(handle.peer_id)
-                            transceiver.sender.replaceTrack(new_track)
-                            break
-                except Exception as e:
-                    log_exception(context="Ошибка при replaceTrack в _on_open")
-            
             post(self.events, "peer_joined", room_id=handle.room_id, peer_id=handle.peer_id)
 
         @channel.on("message")
