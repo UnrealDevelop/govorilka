@@ -9,7 +9,7 @@ from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
 
 from .crashlog import log_exception
 from .events import post
-from .media import MicTrack, Speaker
+from .media import MicTrack, Speaker  # <--- ТЕПЕРЬ ИМПОРТ ТОЛЬКО ТАКОЙ
 from .protocol import TEXT, decode, encode
 from .rooms import RoomBook, RoomError
 from .tickets import decode_ticket, encode_ticket
