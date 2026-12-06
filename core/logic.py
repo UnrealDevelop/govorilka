@@ -1,8 +1,4 @@
-"""Логика приложения: asyncio-цикл, команды из UI, события в UI.
-
-Не зависит от конкретного GUI-фреймворка. Запускается в отдельном потоке,
-поэтому UI не замерзает.
-"""
+"""Логика приложения."""
 
 import asyncio
 import queue
@@ -16,17 +12,14 @@ from core.tickets import decode_ticket
 
 DEFAULT_LEVEL = PrivacyLevel.RESTRICTED
 
-
 class Logic:
-    """Крутит asyncio-цикл и выполняет команды из очереди UI."""
-
     def __init__(self, commands, events):
         self.commands = commands
         self.events = events
         self.level = DEFAULT_LEVEL
         self.swarm = None
-        self.in_device = None  # выбор микрофона до создания Swarm
-        self.out_device = None  # выбор динамиков до создания Swarm
+        self.in_device = None
+        self.out_device = None
 
     def run_blocking(self):
         try:
@@ -71,8 +64,7 @@ class Logic:
                 if self.swarm is None:
                     raise RoomError("сначала создайте комнату")
                 await self.swarm.add_answer(cmd["answer"])
-                post(self.events, "status", tab="host",
-                     text="ответ гостя принят — устанавливается соединение")
+                post(self.events, "status", tab="host", text="ответ гостя принят")
             elif kind == "accept_invitation":
                 swarm = self._ensure()
                 room_id = None
@@ -84,10 +76,16 @@ class Logic:
             elif kind == "mute":
                 if self.swarm is not None:
                     self.swarm.set_muted(cmd["muted"])
+            elif kind == "mute_peer":
+                if self.swarm is not None:
+                    self.swarm.mute_peer(cmd["peer_id"], cmd["muted"])
             elif kind == "broadcast":
                 if self.swarm is None:
                     raise RoomError("нет активной комнаты")
                 self.swarm.broadcast(cmd["room_id"], cmd["text"])
+            elif kind == "delete_room":
+                if self.swarm is not None:
+                    await self.swarm.delete_room(cmd["room_id"])
             elif kind == "list_devices":
                 from core.media import list_devices
                 inputs, outputs = list_devices()
@@ -102,5 +100,4 @@ class Logic:
         except (RoomError, ValueError) as e:
             post(self.events, "error", message=str(e))
         except Exception as e:
-            post(self.events, "error",
-                 message=f"внутренняя ошибка: {type(e).__name__}: {e}")
+            post(self.events, "error", message=f"внутренняя ошибка: {type(e).__name__}: {e}")
